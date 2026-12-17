@@ -65,12 +65,15 @@ const report = load(kind)
 const content = buildMarkdown(report)
 const title = kind === 'refresh' ? 'IPTV 资源站更新' : 'IPTV 探活报告'
 
-async function post(url, options) {
+// 返回 true 仅当 HTTP 成功且业务码也成功。PushPlus / Server酱 业务失败时仍回 HTTP 200，
+// 必须解析 body 里的 code，否则会误报「推送完成」。
+async function post(url, options, check) {
   try {
     const res = await fetch(url, options)
     const txt = await res.text()
-    console.log(`[notify] ${res.status} ${txt.slice(0, 200)}`)
-    return res.ok
+    console.log(`[notify] HTTP ${res.status} ${txt.slice(0, 300)}`)
+    if (!res.ok) return false
+    return check(txt)
   } catch (e) {
     console.error(`[notify] 请求失败：${e?.message || e}`)
     return false
@@ -85,6 +88,14 @@ if (pushplusToken) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+  }, (txt) => {
+    try {
+      const j = JSON.parse(txt)
+      if (j.code === 200) return true
+      console.error(`[notify] PushPlus 业务失败 code=${j.code}：${j.msg || j.data || ''}`)
+      if (j.code === 905) console.error('[notify] PushPlus 账号未实名认证，请到 https://verify.pushplus.plus 完成实名后重试。')
+    } catch { console.error('[notify] PushPlus 返回非 JSON') }
+    return false
   })) || sent
 }
 if (serverchanKey) {
@@ -93,6 +104,13 @@ if (serverchanKey) {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
+  }, (txt) => {
+    try {
+      const j = JSON.parse(txt)
+      if (j.code === 0) return true
+      console.error(`[notify] Server酱业务失败 code=${j.code}：${j.message || ''}`)
+    } catch { console.error('[notify] Server酱返回非 JSON') }
+    return false
   })) || sent
 }
 
