@@ -4,13 +4,14 @@ import { writeJsonFileSync } from "./fileUtil.js"
 import { dataPath } from "./paths.js"
 import { printBlue, printGreen, printYellow, printRed } from "./colorOut.js"
 import { enableTvgNormalize, enableDisplayNameUnify, externalLogoBase } from "../config.js"
-import { getCanonicalMap, normalizeKey, normalizeTvgName, getPlaybackChannelIds } from "./channelNormalize.js"
-import { matchKeywordGroup } from "./groupRulesAPI.js"
-import { normalizeHiddenRules, matchHiddenRule } from "./hiddenRules.js"
-import { matchSourceFallbackGroup } from "./sourceGroupFallback.js"
+import { getCanonicalMap, normalizeKey, getPlaybackStatusLookup } from "./channelNormalize.js"
+import { getKeywordGroupRules, getKeywordSortGroups, matchGroupByRules, matchSourceGroupByRules, sortChannelsByKeywords } from "./groupRulesAPI.js"
+import { getNameSuffixRules, stripNameSuffixes } from "./nameSuffixAPI.js"
+import { normalizeHiddenRules, matchHiddenRule, createKeepFilter } from "./hiddenRules.js"
+import { getFallbackMap, matchFallbackByMap } from "./sourceGroupFallback.js"
 import { collectOptsUntilUrl, renderOpts, needsOpts } from "./channelOpts.js"
 import { stripVolatileParams } from "./urlIdentity.js"
-import { parseCatchupAttrs, renderCatchupAttrs } from "./channelCatchup.js"
+import { createCatchupRenderer, HEADER_CATCHUP, parseCatchupAttrs, renderCatchupAttrs } from "./channelCatchup.js"
 import { markFengshowsLiveUrls } from "../extractors/fengshows/channels.js"
 import { ANNOUNCEMENT, isAnnouncementChannel, protectAnnouncementConfig, systemChannelByUrl } from "./announcement.js"
 
@@ -45,7 +46,7 @@ export const DEFAULT_GROUP_ORDER = [
   ...SPORTS_GROUPS,
   '赛事直播',
   '央视', '卫视', '央视频', '亚太', '国际', '影视', '少儿', '教育', '娱乐时尚', '文旅', 'iPanda',
-  'B站', '抖音', '虎牙', '斗鱼',
+  'B站', '抖音', '虎牙', '斗鱼', 'YY直播',
 ]
 
 const LOCAL_GROUP_NAMES = new Set([
@@ -127,6 +128,8 @@ const DEFAULT_CONFIG = {
   channelGroupMap: {},      // 单频道归类： "原始分组::频道ID" → 目标分组名
   channelRenameMap: {},     // 单频道重命名： "原始分组::频道ID" → 新显示名
   channelOrder: {},         // 组内频道顺序： 显示分组名 → ["原始分组::频道ID", ...]
+  channelOrderNames: {},    // 存顺序时各条的显示名： 显示分组名 → { "原始分组::频道ID": 显示名 }；
+                            // 订阅源换地址、频道 ID 变了时按名字找回原位（见 sortChannelsByOrder）
   hiddenChannels: [],       // 隐藏的频道ID列表
   customGroups: [],         // 自定义分组 [{name, order, hidden?}]；hidden=true 为整组隐藏，见 getHiddenCustomGroupNames
   groupOrder: [],           // 分组显示顺序
@@ -134,8 +137,10 @@ const DEFAULT_CONFIG = {
   groupRenameMap: {},       // 分组重命名映射 { 原始名: 新名 }
   groupSortMode: {},        // 组内排序模式 { 显示分组名: 'name' }；'name'=按名称自动排序，缺省=手动(channelOrder)
   disabledSources: [],      // 本档禁用的源（issue #29/#68）：['migu' | 'bi:<id>' | 'ext:<id>']，黑名单——新源默认全档可见
-  hiddenRules: []           // 按名字长期屏蔽（issue #123）：[{value, mode:'exact'|'contains'}]，
+  hiddenRules: [],          // 按名字长期屏蔽（issue #123）：[{value, mode:'exact'|'contains'}]，
                             // 与 hiddenChannels 的区别是不绑频道 ID——源换址 / 频道每天重建都照样生效
+  keepRules: [],            // 只保留匹配项：写法同 hiddenRules，勾选来源里没命中的频道不出现（见 hiddenRules.js）
+  keepRuleSources: []       // 只保留规则管哪些来源：['migu' | 'bi:<id>' | 'ext:<id>' | 模块 id]；空 = 只保留规则不生效
 }
 
 // 时效 / 签名参数的剥离（issue #123）在 urlIdentity.js：自定义源经代理转发的频道引用也按它算，见 customSourceProxy.js
@@ -208,7 +213,7 @@ export function saveConfig(profile, config) {
  * 属性值里可以有逗号（回看模板 `rrsip=A,rrsip=B`，issue #200；外部源频道名写进
  * tvg-id="…"），按第一个逗号切会把属性残渣当成频道名。
  */
-function extinfName(line) {
+export function extinfName(line) {
   let quoted = false
   for (let i = 0; i < line.length; i++) {
     if (line[i] === '"') quoted = !quoted
@@ -220,18 +225,20 @@ function extinfName(line) {
 /**
  * 解析 interface.txt 文件
  */
-export function parseInterfaceTxt({ forTxt = false } = {}) {
+export function parseInterfaceTxt({ forTxt = false, content, withStatus = true } = {}) {
   try {
     const interfacePath = dataPath('interface.txt')
-    if (!existsSync(interfacePath)) {
+    if (content === undefined && !existsSync(interfacePath)) {
       printYellow("interface.txt 不存在")
       return []
     }
     
-    const content = readFileSync(interfacePath, 'utf-8')
+    content ??= readFileSync(interfacePath, 'utf-8')
     const lines = (forTxt ? content : markFengshowsLiveUrls(content)).split('\n')
     const groups = {}
-    const playbackIds = getPlaybackChannelIds()   // 解析一次：用于逐频道判定有无节目单（issue #38）
+    // 只有后台展示配对状态。读一次快照，避免在挂载卷上逐台 stat 节目单和别名表。
+    const epgStatusFor = withStatus ? getPlaybackStatusLookup() : null
+    const canonicalMap = withStatus && enableTvgNormalize ? getCanonicalMap() : null
 
     let currentGroup = null
     
@@ -245,13 +252,14 @@ export function parseInterfaceTxt({ forTxt = false } = {}) {
       
       // 解析频道信息
       if (line.startsWith('#EXTINF:')) {
+        const channelName = extinfName(line)
+        const isRadio = / radio="true"/i.test(line.slice(0, line.length - channelName.length))
         const tvgIdMatch = line.match(/tvg-id="([^"]*)"/)
         const tvgNameMatch = line.match(/tvg-name="([^"]*)"/)
         const tvgLogoMatch = line.match(/tvg-logo="([^"]*)"/)
         const groupMatch = line.match(/group-title="([^"]*)"/)
         const sourceIdsMatch = line.match(/source-ids="([^"]*)"/)   // 源归属（issue #29/#68），内部属性
         const catchup = parseCatchupAttrs(line)   // 频道级回看声明（issue #119 / #190）
-        const channelName = extinfName(line)
 
         // 播放地址不一定紧跟 EXTINF——防盗链频道中间夹着 #EXTVLCOPT，
         // 要连同 opts 一起收下，并把游标推到地址行，否则 opt 行会被当成播放地址。
@@ -279,9 +287,8 @@ export function parseInterfaceTxt({ forTxt = false } = {}) {
           const logo = tvgLogoMatch ? tvgLogoMatch[1] : ''
           // 配对状态（issue #38）：让后台「我的频道」每个频道直接看到节目单 / 台标是否命中，不用逐个点开。
           // 节目单：按订阅实际写出的 tvg-id（开启归一时取规范名）对 playback.xml 的 channel id 判定。
-          const canonical = enableTvgNormalize ? normalizeTvgName(tvgName) : null
-          const epgId = canonical || tvgName
-          const epgMatched = playbackIds.has(epgId) || playbackIds.has(channelName)
+          const canonical = canonicalMap?.get(normalizeKey(tvgName || channelName))
+          const epgId = canonical || tvgIdMatch?.[1] || tvgName || channelName
 
           groups[groupName].push({
             id: channelId,
@@ -289,10 +296,12 @@ export function parseInterfaceTxt({ forTxt = false } = {}) {
             tvgId: tvgIdMatch ? tvgIdMatch[1] : '',
             tvgName: tvgName,
             logo,
-            logoStatus: classifyLogo(logo),       // local | source | auto | none
-            epgMatched,                            // 该频道是否有节目单
-            epgName: epgMatched ? epgId : '',      // 命中的规范名（详情里展示，解释「显示名虽特殊但已归一匹配」）
+            ...(isRadio ? { radio: true } : {}),
+            ...(withStatus ? { logoStatus: classifyLogo(logo), ...epgStatusFor(epgId) } : {}),
             url: url,
+            // 改写成本机入口前的原地址（自定义源开了「经网络代理转发」/ 最高画质起播等）。后台按原地址
+            // 认频道的地方要用它——失效检测报的是原地址，拿去对 url 一个都对不上。没改写过的不带该字段
+            ...(identityUrl ? { identityUrl } : {}),
             originalGroup: groupName,
             // 源归属（issue #29/#68 按档过滤）：来自哪些源（migu / bi:<id> / ext:<id>，去重并集）。
             // 分号分隔（见 updateData 写入处）；旧数据无该属性 → 空数组=不过滤。
@@ -372,7 +381,11 @@ export function getHiddenCustomGroupNames(config) {
 export function collectGroupConflicts(groups, config) {
   config = protectAnnouncementConfig(config)
   const renameMap = config?.groupRenameMap || {}
+  const hiddenChannels = new Set(config?.hiddenChannels || [])
+  const disabledSources = new Set(Array.isArray(config.disabledSources) ? config.disabledSources : [])
   const hiddenRules = normalizeHiddenRules(config?.hiddenRules)   // 规整一次，循环内复用
+  const keepFilter = createKeepFilter(config?.keepRules, config?.keepRuleSources)
+  const keywordRules = getKeywordGroupRules()
   const occupiedNames = new Map([['未分组', '__reserved_ungrouped__']])
   const conflicts = []
 
@@ -386,18 +399,26 @@ export function collectGroupConflicts(groups, config) {
     // 否则把别的分组改名成它、或新建同名分组时会误报「分组已存在」却在列表里找不到它（issue #35）。
     const stillVisible = group.channels.some(channel => {
       const channelKey = `${group.name}::${channel.id}`
-      if (config?.hiddenChannels?.includes(channelKey)) return false      // 被隐藏
+      if (hiddenChannels.has(channelKey)) return false      // 被隐藏
       // 被名字规则屏蔽（issue #123）——与 applyConfig 的判定同源。漏了这条，
       // 一个被规则清空的分组会继续占着分组名，用户改名 / 新建同名分组时误报「分组已存在」
       // 却在列表里找不到它（就是 issue #35 那套症状）。
       if (hiddenRules.length > 0
           && matchHiddenRule([channel.name, config?.channelRenameMap?.[channelKey]], hiddenRules)) return false
+      // 被只保留规则排除——同上，与 applyConfig 同源
+      if (keepFilter && keepFilter([channel.name, config?.channelRenameMap?.[channelKey]], channel.sourceIds)) return false
       if (config?.channelGroupMap?.[channelKey]) return false             // 被移动到别的分组
       if (isGroupDeleted(group.name, config?.deletedGroups)) return false // 整组被删除
+      // 被原分组名规则并到别的分组（改名优先，与 applyConfig 同源）：不然「NBA体育」并走后还占着名字，
+      // 把别的分组改名成它时报「已存在」却在列表里找不到（issue #35 那套症状）
+      if (!renameMap[group.name]) {
+        const mergedInto = matchSourceGroupByRules(group.name, channel.sourceIds, keywordRules)
+        if (mergedInto && mergedInto !== group.name) return false
+      }
       // 全部来源被本档禁用（issue #29/#68）——与 applyConfig 的过滤语义一致
-      if (Array.isArray(config?.disabledSources) && config.disabledSources.length > 0
+      if (disabledSources.size > 0
           && Array.isArray(channel.sourceIds) && channel.sourceIds.length > 0
-          && channel.sourceIds.every(id => config.disabledSources.includes(id))) return false
+          && channel.sourceIds.every(id => disabledSources.has(id))) return false
       return true
     })
     if (!stillVisible) continue
@@ -466,8 +487,15 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
     
     // 2. 应用配置
     const resultGroups = {}
+    const movedIn = new Set()   // 从别的分组移进来的频道（步骤 6 给没手动排过序的分组用）
     const channelGroupMap = config.channelGroupMap || {}
+    const hiddenChannels = new Set(config.hiddenChannels || [])
+    const disabledSources = new Set(Array.isArray(config.disabledSources) ? config.disabledSources : [])
+    const keywordRules = getKeywordGroupRules()
+    let fallbackMap  // 仅遇到未分组且未命中关键字的频道时才读外部源配置
     const hiddenRules = normalizeHiddenRules(config.hiddenRules)   // 规整一次，循环内复用；无规则时零成本
+    const keepFilter = createKeepFilter(config.keepRules, config.keepRuleSources)   // 不生效时为 null
+    const nameSuffixes = getNameSuffixRules()   // 去掉名称后缀（全局，频道别名页）；没配时为空数组
 
     // EPG 名称规整（#39）/ 统一显示名（#56）共用「归一 key → 规范名」映射；构建一次循环内复用，getCanonicalMap 内部按文件 mtime 缓存
     const canonicalMap = (enableTvgNormalize || enableDisplayNameUnify) ? getCanonicalMap() : null
@@ -483,10 +511,15 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
       const renamedName = protectedAnnouncement ? '' : config.channelRenameMap?.[channelKey]
       if (renamedName) {
         channel.name = renamedName
+      } else if (!protectedAnnouncement && nameSuffixes.length > 0) {
+        // 去掉名称后缀：「民視 HD」「民視(備用)」都显示成「民視」，按名字合并线路的播放器就合成一个台。
+        // 放在屏蔽规则、关键字分组之前，后面按名字判的都看去掉后缀的名字（屏蔽规则另外还认原名）。
+        // 只改显示名，tvg-name 不动；下面「统一显示名」命中规范名时仍以规范名为准。
+        channel.name = stripNameSuffixes(channel.name, nameSuffixes)
       }
 
       // 跳过隐藏的频道（按分组独立隐藏）。公告频道同样可隐藏：它只是不能删、不能挪、不能改名。
-      if (config.hiddenChannels?.includes(channelKey)) {
+      if (hiddenChannels.has(channelKey)) {
         return
       }
 
@@ -498,11 +531,17 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
         return
       }
 
+      // 只保留匹配项：勾选来源里的频道，原始名与显示名都没命中任何一条只保留规则就不出现，
+      // 源以后新加的频道也一样。没勾的来源不受影响（判定细节见 hiddenRules.js createKeepFilter）。
+      if (keepFilter && keepFilter([originalName, channel.name], channel.sourceIds)) {
+        return
+      }
+
       // 按档禁用源（issue #29/#68）：该频道的**所有**来源都被本档禁用才隐藏——
       // 多源提供的同一频道只要有一个来源未禁用就保留；旧 interface.txt 无源标记（sourceIds 空）→ 不过滤。
-      if (Array.isArray(config.disabledSources) && config.disabledSources.length > 0
+      if (disabledSources.size > 0
           && Array.isArray(channel.sourceIds) && channel.sourceIds.length > 0
-          && channel.sourceIds.every(id => config.disabledSources.includes(id))) {
+          && channel.sourceIds.every(id => disabledSources.has(id))) {
         return
       }
 
@@ -514,8 +553,9 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
         return
       }
 
-      // 目标分组优先级：单频道移动 > 关键字自动分组(仅未分组) > 分组重命名 > 原始分组
+      // 目标分组优先级：单频道移动 > 关键字自动分组(仅未分组) > 分组重命名 > 原分组名规则(仅自定义源) > 原始分组
       let targetGroup
+      let mergedByRule = false
       if (movedTo) {
         targetGroup = movedTo
       } else {
@@ -524,10 +564,19 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
           // 关键字自动分组（issue #69）：只对「未分组」频道按名字子串匹配规则（首条命中胜），
           // 让自定义源里没写分组、每次刷新又回到未分组的新频道自动归位；不动源已分好的组。
           // 规则未命中时，勾选「忽略源自带分组」的源按其默认分组兜底（issue #110）。
-          const kw = matchKeywordGroup(channel.name) || matchSourceFallbackGroup(channel.sourceIds)
+          const kw = matchGroupByRules(channel.name, keywordRules)
+            || matchFallbackByMap(channel.sourceIds, fallbackMap ??= getFallbackMap())
           if (kw) targetGroup = kw
         } else if (!protectedAnnouncement && config.groupRenameMap && config.groupRenameMap[targetGroup]) {
           targetGroup = config.groupRenameMap[targetGroup]
+        } else if (!protectedAnnouncement) {
+          // 按原分组名整组归并：自定义源里原分组名含规则里「原分组名」关键字的，整组并到规则的分组，
+          // 源以后新加的频道、换了地址的频道都跟着走。放在改名之后：本档改过名的源分组以改名为准。
+          const byGroup = matchSourceGroupByRules(targetGroup, channel.sourceIds, keywordRules)
+          if (byGroup && byGroup !== targetGroup) {
+            targetGroup = byGroup
+            mergedByRule = true
+          }
         }
       }
 
@@ -558,6 +607,11 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
         resultGroups[targetGroup] = []
       }
       resultGroups[targetGroup].push(channel)
+      // 按原分组名规则并进来的和手动移进来的一样：没手动排过序的分组里，同名线路排在一起
+      if (mergedByRule
+          || (movedTo && movedTo !== channel.originalGroup && movedTo !== config.groupRenameMap?.[channel.originalGroup])) {
+        movedIn.add(channel)
+      }
     })
 
     // 3. 补齐自定义空分组（整组隐藏的不补）
@@ -637,28 +691,38 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
     const announcementIndex = result.findIndex(group => group.name === ANNOUNCEMENT.group)
     if (announcementIndex > 0) result.unshift(...result.splice(announcementIndex, 1))
 
-    // 6. 应用组内频道排序：groupSortMode='name' 的组按名称自动排序（中文按拼音、含数字按数值，
-    //    依赖 Node full-ICU），否则按手动拖拽顺序 channelOrder（显示分组名 → ["原始分组::频道ID"]）。
+    // 6. 应用组内频道排序，先后顺序：
+    //    ① 「设置 → 自动分组」里勾了「组内按关键字顺序排列」的分组按关键字先后排（全局规则，各档一样；
+    //       分组标上 keywordSorted，后台据此锁住手动排序）；
+    //    ② groupSortMode='name' 的组按名称自动排序（中文按拼音、含数字按数值，依赖 Node full-ICU）；
+    //    ③ 否则按手动拖拽顺序 channelOrder（显示分组名 → ["原始分组::频道ID"]），
+    //       频道 ID 变了的按 channelOrderNames 记下的名字找回原位（见 sortChannelsByOrder）；
+    //    ④ 没手动排过序的组保持源的先后，只把移进来的同名频道挪到同名线路后面（见 placeMovedAfterSameName）。
+    const keywordSortGroups = getKeywordSortGroups(keywordRules)
+    let collator
     const channelOrder = config.channelOrder || {}
+    const channelOrderNames = config.channelOrderNames || {}
     const groupSortMode = config.groupSortMode || {}
     const hiddenResult = Array.isArray(hiddenCustomGroups)
       ? [...hiddenCustom].map(name => ({ name, channels: hiddenCustomChannels[name] || [] }))
       : []
     ;[...result, ...hiddenResult].forEach(group => {
+      const sortKeywords = group.name !== ANNOUNCEMENT.group && keywordSortGroups.get(group.name)
+      if (sortKeywords) {
+        group.channels = sortChannelsByKeywords(group.channels, sortKeywords)
+        group.keywordSorted = true
+        return
+      }
       if (groupSortMode[group.name] === 'name') {
-        group.channels.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'zh', { numeric: true }))
+        collator ??= new Intl.Collator('zh', { numeric: true })
+        group.channels.sort((a, b) => collator.compare(a.name || '', b.name || ''))
         return
       }
       const order = channelOrder[group.name]
       if (Array.isArray(order) && order.length > 0) {
-        group.channels.sort((a, b) => {
-          const ia = order.indexOf(`${a.originalGroup}::${a.id}`)
-          const ib = order.indexOf(`${b.originalGroup}::${b.id}`)
-          if (ia !== -1 && ib !== -1) return ia - ib
-          if (ia !== -1) return -1   // 已排序的在前
-          if (ib !== -1) return 1
-          return 0                   // 都不在列表中：保持相对顺序（V8 稳定排序）
-        })
+        group.channels = sortChannelsByOrder(group.channels, order, channelOrderNames[group.name])
+      } else if (movedIn.size > 0) {
+        group.channels = placeMovedAfterSameName(group.channels, channel => movedIn.has(channel))
       }
     })
 
@@ -675,16 +739,119 @@ export function applyConfig(groups, config, { hiddenCustomGroups = null } = {}) 
   }
 }
 
+/** 同名比对口径：去首尾空白、不分大小写（与后台「同名线路」面板的 sameNameKey 一致） */
+function sameNameKey(name) {
+  return String(name || '').trim().toLowerCase()
+}
+
+/**
+ * 按手动排序（channelOrder 里的 ["原始分组::频道ID", ...]）排一个分组的频道，返回新数组。
+ *
+ * 不在顺序表里的频道是上次排序之后才出现的：新加的源，或者订阅源换了地址的线路（ID 含地址）。
+ * names（channelOrderNames 里该组的 { "原始分组::频道ID": 保存顺序时的显示名 }）在的话，先按名字
+ * 认领：顺序表里这次没出现的条目，由同名的新 ID 顶回它原来的位置（多条同名按先后一一对应）。
+ * 订阅源整批换地址、所有频道 ID 都变了，手动顺序也不会整组掉到组尾。
+ * 认领不到的：和已排好的某个频道同名时，紧跟在它最后一条同名线路后面——同一台的几条线路仍挨在一起；
+ * 没有同名的按原先相对顺序排到组尾。
+ */
+export function sortChannelsByOrder(channels, order, names) {
+  const rank = new Map()
+  order.forEach((key, i) => { if (!rank.has(key)) rank.set(key, i) })
+  const keyOf = channel => `${channel.originalGroup}::${channel.id}`
+
+  // 顺序表里这次没出现的条目，按记下的名字分桶（桶内按位置先后）
+  const present = new Set(channels.map(keyOf))
+  const vacant = new Map()
+  if (names && typeof names === 'object') {
+    for (const [key, i] of rank) {
+      if (present.has(key) || typeof names[key] !== 'string' || !names[key].trim()) continue
+      const name = sameNameKey(names[key])
+      if (!vacant.has(name)) vacant.set(name, [])
+      vacant.get(name).push(i)
+    }
+  }
+  // 从末尾取最早的空位，同名线路很多时也不需要反复移动数组。
+  for (const slots of vacant.values()) slots.reverse()
+  const position = new Map()
+  for (const channel of channels) {
+    const key = keyOf(channel)
+    if (rank.has(key)) position.set(channel, rank.get(key))
+    else {
+      const slots = vacant.get(sameNameKey(channel.name))
+      if (slots?.length) position.set(channel, slots.pop())
+    }
+  }
+
+  const result = channels
+    .filter(channel => position.has(channel))
+    .sort((a, b) => position.get(a) - position.get(b))
+  return insertAfterLastSameName(result, channels.filter(channel => !position.has(channel)))
+}
+
+// 只以已有线路为锚点。先记住每个名字最后出现的位置，再按原顺序一次合并，
+// 避免每条新线路倒查整组、反复 splice。没有锚点的线路按输入顺序留在末尾。
+function insertAfterLastSameName(base, additions) {
+  if (!additions.length) return base
+  if (!base.length) return additions
+  const last = new Map()
+  base.forEach((channel, i) => last.set(sameNameKey(channel.name), i))
+  const after = new Map()
+  for (const channel of additions) {
+    const index = last.get(sameNameKey(channel.name)) ?? base.length
+    if (!after.has(index)) after.set(index, [])
+    after.get(index).push(channel)
+  }
+  const result = []
+  base.forEach((channel, i) => {
+    result.push(channel)
+    for (const extra of after.get(i) || []) result.push(extra)
+  })
+  for (const extra of after.get(base.length) || []) result.push(extra)
+  return result
+}
+
+/**
+ * 没手动排过序的分组：从别的分组移进来的频道，组里有同名线路时紧跟在最后一条同名线路后面，
+ * 返回新数组（没有要挪的原样返回）。
+ *
+ * 这种分组按源的先后排，移进来的频道落在哪取决于它原来的分组排在前还是排在后——把上海模块的
+ * 「东方卫视」移进卫视组，咪咕那条在组首、它在组尾。手动排过序的分组由 sortChannelsByOrder
+ * 把新线路排到同名线路后面，这里补上没排过序的情况，同一台的几条线路都挨在一起。
+ *
+ * 只挪移进来的：组里原有频道的先后、订阅源自带的几条同名线路都不动；没有同名的留在原位。
+ * 同名的几条全是移进来的（组里原本没有这个名字）时，第一条留在原位，后面几条跟着它。
+ */
+export function placeMovedAfterSameName(channels, isMoved) {
+  if (!channels.some(isMoved)) return channels
+  const nativeNames = new Set()
+  for (const channel of channels) {
+    if (!isMoved(channel)) nativeNames.add(sameNameKey(channel.name))
+  }
+  const anchored = new Set()   // 组里原本没有、由第一条移进来的频道占住位置的名字
+  const result = []
+  const relocate = []
+  for (const channel of channels) {
+    const name = sameNameKey(channel.name)
+    if (!isMoved(channel) || !name) { result.push(channel); continue }
+    if (nativeNames.has(name) || anchored.has(name)) relocate.push(channel)
+    else { anchored.add(name); result.push(channel) }
+  }
+  if (relocate.length === 0) return channels
+  return insertAfterLastSameName(result, relocate)
+}
+
 /**
  * 生成 M3U8 格式内容
  */
 export function generateM3u8(groups) {
-  let content = '#EXTM3U x-tvg-url="${replace}/playback.xml" catchup="append" catchup-source="?playbackbegin=${(b)yyyyMMddHHmmss}&playbackend=${(e)yyyyMMddHHmmss}"\n'
-  
+  let content = `#EXTM3U x-tvg-url="\${replace}/playback.xml"${renderCatchupAttrs(HEADER_CATCHUP)}\n`
+  // 按配置档重排后的顺序判断：行内回看声明之后补写文件头那份，见 createCatchupRenderer
+  const catchupAttrsFor = createCatchupRenderer()
+
   groups.forEach(group => {
     group.channels.forEach(channel => {
-      const catchupAttr = renderCatchupAttrs(channel)
-      content += `#EXTINF:-1 tvg-id="${channel.tvgId}" tvg-name="${channel.tvgName}" tvg-logo="${channel.logo}"${catchupAttr} group-title="${group.name}",${channel.name}\n`
+      const catchupAttr = catchupAttrsFor(channel)
+      content += `#EXTINF:-1 tvg-id="${channel.tvgId}" tvg-name="${channel.tvgName}" tvg-logo="${channel.logo}"${channel.radio ? ' radio="true"' : ''}${catchupAttr} group-title="${group.name}",${channel.name}\n`
       // 防盗链频道的请求头必须夹在 EXTINF 和地址之间；无 opts 时为空串，输出不变
       content += renderOpts(channel.opts)
       content += `${channel.url}\n`

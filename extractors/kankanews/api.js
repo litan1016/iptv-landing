@@ -19,6 +19,8 @@ export const SCENIC_DETAIL_URL = 'https://kapi.kankanews.com/content/pc/news/det
 const DETAIL_RETRY_MS = 60 * 1000
 const DEFAULT_REFRESH_MS = 150 * 1000
 const EXPIRY_SKEW_MS = 5 * 60 * 1000
+// CDN 拒了 token 后作废重取，同一台（景观五路算一台）至少隔这么久，免得新 token 也被拒时反复打官网接口
+export const REISSUE_MIN_MS = 10 * 1000
 const SCENIC_CONTENT_ID = '8029037XEw6'
 
 // 官网 jsencrypt.js 把 RSA decrypt 改成了公钥运算；接口返回的是私钥分块处理后的
@@ -54,6 +56,7 @@ const CHANNEL_BY_ID = new Map(CHANNELS.map(channel => [channel.id, channel]))
 const SCENIC_BY_ID = new Map(SCENIC_CHANNELS.map(channel => [channel.id, channel]))
 const detailCache = new Map()
 const detailPending = new Map()
+const lastReissue = new Map()
 let scenicCache = null
 let scenicPending = null
 
@@ -142,6 +145,14 @@ function validStreamUrl(raw) {
       && url.search.length > 1
   } catch {
     return false
+  }
+}
+
+export function streamToken(rawUrl) {
+  try {
+    return new URL(rawUrl).searchParams.get('token') || ''
+  } catch {
+    return ''
   }
 }
 
@@ -312,6 +323,8 @@ async function cachedScenicDetails(options = {}) {
   }
 }
 
+// 地址 token 绑定服务端取详情时的 UA（换 UA 即 403），只能由服务端取清单。声明 proxyHls 后，
+// 服务端取清单失败会回 502 加中文原因；不声明会回退 302 把播放器跳去官网地址，必然 403（#244）。
 export async function resolveChannel(ref, ctx = {}) {
   try {
     const scenicMatch = /^kankanews-scenic-(\d{4,5})$/.exec(String(ref || ''))
@@ -325,6 +338,7 @@ export async function resolveChannel(ref, ctx = {}) {
         url: detail.url,
         desc: `${definition.name}播放地址获取成功`,
         upstreamHeaders: UPSTREAM_HEADERS,
+        proxyHls: true,
       }
     }
 
@@ -335,15 +349,39 @@ export async function resolveChannel(ref, ctx = {}) {
       url: cached.detail.url,
       desc: `${CHANNEL_BY_ID.get(match[1]).name}播放地址获取成功`,
       upstreamHeaders: UPSTREAM_HEADERS,
+      proxyHls: true,
     }
   } catch (error) {
     return { url: '', desc: `看看新闻链接请求失败：${error?.message || String(error)}` }
   }
 }
 
+/**
+ * 全代理回源时官网 CDN 对这张 token 回了 403。官网 CDN 对同一张 token 限频（约 1 秒超过 10 次），
+ * 超了整张永久作废，等缓存到期要两分多钟；这里立刻丢掉缓存，下一次播放请求重新验签取一张。
+ * 返回是否真的作废了：token 已经换过、或这台刚重取过（REISSUE_MIN_MS 内）都不动。
+ */
+export function dropRejectedToken(ref, token, now = Date.now()) {
+  if (!token) return false
+  const scenic = /^kankanews-scenic-(\d{4,5})$/.test(String(ref || ''))
+  const channelId = scenic ? '' : /^kankanews-(\d{1,2})$/.exec(String(ref || ''))?.[1]
+  if (!scenic && !CHANNEL_BY_ID.has(channelId)) return false
+  const key = scenic ? 'scenic' : channelId
+  const urls = scenic
+    ? [...(scenicCache?.bundle.details.values() || [])].map(detail => detail.url)
+    : [detailCache.get(channelId)?.detail.url]
+  if (!urls.some(url => url && streamToken(url) === token)) return false
+  if (now - (lastReissue.get(key) || 0) < REISSUE_MIN_MS) return false
+  lastReissue.set(key, now)
+  if (scenic) scenicCache = null
+  else detailCache.delete(channelId)
+  return true
+}
+
 export function clearCache() {
   detailCache.clear()
   detailPending.clear()
+  lastReissue.clear()
   scenicCache = null
   scenicPending = null
 }

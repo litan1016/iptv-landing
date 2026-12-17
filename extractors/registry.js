@@ -61,8 +61,14 @@
  *   channelHlsMode        string  可选；'proxy' 或 'relay'，在输出时覆盖频道缓存中的
  *                                 HLS 路由标记，适合整个平台统一要求代理的模块
  *   channelHlsModeForConfig(config) 可选；按当前生效配置返回 'proxy'/'relay'，覆盖上面的固定模式
+ *   compatRelay          boolean 可选；true 表示模块的 302 频道（${replace}/<ref>）在兼容版订阅
+ *                                 （?relay=1/2）里改写成 /relay/<ref>.m3u8，由本机取清单给不跟随
+ *                                 302 的播放器；默认不改写（有的 CDN 不让服务器取清单）
  *   relayProxyCompatible boolean 可选；true 表示模块的 relay 频道可被 `?relay=2`
  *                                 安全升级为全代理；默认不升级，避免破坏拒绝服务端分片的 CDN
+ *   compatProxy          boolean 可选；true 表示模块的 relay 频道（/relay/<ref>.m3u8）在兼容版、全代理版订阅
+ *                                 （?relay=1/2）里都改写成 /proxy/<ref>.m3u8，由模块自己的本机路由接手
+ *                                 （虎牙：标准版播放器直连分片，另两版服务器转封装，issue #269）
  *   resolveBurstGuard     boolean 可选；true 表示播放请求经 utils/clientScanGuard.js 的客户端
  *                                 批量探测防护：同一客户端短时间连续请求多个不同频道（播放器
  *                                 刷新预览图 / 检测可用性 / 失败自动换台）时本地拒绝、不打上游。
@@ -83,16 +89,21 @@
  *                                 说明和「测试」里断在代理之后的失败项按它告诉用户往代理规则里加什么
  *   streamType            string  可选；默认 hls，flv 由本机流式代理且不转码。
  *                                 FLV resolve 须返回 validateMediaUrl 校验官方调度跳转。
+ *   hasReplayQuery(query) 可选；同一入口直播为 FLV、回看为 HLS 时供 HEAD 本地探测使用。
  *   streamTypeForConfig(config) 可选；格式由用户选的模块（抖音）按生效配置返回 'hls'/'flv'。
  *                                 只给后台卡片的「占上行」判断用；播放时仍以 resolve 返回的 streamType 为准
+ *   forwardsMediaForConfig(config, ref) 可选；频道视频走模块自己的本机媒体路由（handleLocalRequest），
+ *                                 路由标记看不出来的，按生效配置和频道引用返回 true 表示这个频道的视频经
+ *                                 服务器转发（央视频的投屏台、会员频道）。同样只给「占上行」判断用
  *   capabilities.catchup boolean false 表示纯直播，不透传回看查询参数。没接官方回看的模块都要写 false，
  *                                 并给每个频道标 catchup:'none'（见下方频道字段）——订阅头带着咪咕的回看模板，
- *                                 不标的频道会继承它。目前只有咪咕不写；scripts/test-extractors.mjs「回看声明」守门
+ *                                 不标的频道会继承它。true 表示模块自行处理回看参数，未声明的咪咕沿用外壳拼接。
  *   configSchema          array   字段描述，后台据此渲染表单、后端据此校验。值会进请求头的
  *                                 文本字段声明 headerValue: true，保存时去首尾空白、拦下非法字符。
  *                                 字段说明 hint 写一句话的字符串；三条以上要点写成字符串数组，
  *                                 后台按编号列表显示
- *   credentialCheck       object  要登录的模块（有 secret 字段或 browserLoginFlow）必需：
+ *   credentialCheck       object  要登录的模块（有 secret 字段或 browserLoginFlow，或像 YouTube 那样
+ *                                 单独导入账号文件）必需：
  *                                 { refresh: 刷新时检查凭证并报 meta.credentialRejected,
  *                                   playback: 播放时发现并经 credentialRejected(config) 上报,
  *                                   degrade: 一句话，凭证失效后播放怎么办 }。
@@ -170,6 +181,7 @@
  *   epg                   object  可选；模块自带的官方节目单，放在 extractors/<id>/epg.js：
  *       {
  *         days: number                         从今天起取几天（上海日期）
+ *         pastDays?: number                    回看往前补几天，按日缓存，展示时按滚动窗口过滤
  *         channels() → [{ ref, name, key }]    哪些频道有节目单：频道 ref → 平台内部 key
  *         async programmes(key, day, { fetchImpl, timeoutMs }) → [{ title, start, stop }]
  *                                              day 为 YYYYMMDD，start / stop 为毫秒时间戳
@@ -191,13 +203,15 @@
  *   opts       string[]，#EXTVLCOPT 的 key=value，交给 utils/channelOpts.js 渲染
  *   proxyHls   可选；清单和分片都经本机代理
  *   relayHls   可选；只由本机刷新/改写清单，分片仍由播放器直连 CDN
- *   catchup    可选 'none'，显式关闭该台继承订阅头的全局回看能力
+ *   catchup    频道级回看模式，和 catchupDays、catchupSource 一起使用。'none' 关闭回看
  *   trailing   可选 true，海外台：排到所在分组最后，跟在各台官方频道与精选列表等外部订阅
  *              之后（extractors/overseas）
  *   leading    可选 true，打头频道：排到所在分组的模块频道最前（多个时保持原顺序）。给并进
  *              别的模块先建好的分组、又该排第一的台用（市县台并进「山东-淄博」的淄博新闻综合）
- *   supplement 可选 true，补充频道：追加在同组所有模块频道之后，不决定分组位置
- *              （咪咕并进地区分组的频道，见 extractors/migu 的 MIGU_LOCAL_SUPPLEMENTS）
+ *   supplement 可选 true，补充频道：紧跟同组同名（或 sameAs 指的）模块频道，没有就追加在同组
+ *              所有模块频道之后，不决定分组位置（咪咕并进地区分组的频道，见 extractors/migu）
+ *   sameAs     可选，同组另一模块里同台频道的台名（只配 supplement 用）：紧跟那台输出，体育/少儿/
+ *              教育组归并时也按它认同台（咪咕与地方官方同台的备用线路，见 MIGU_LOCAL_DUPLICATES）
  *   supersedesFeatured 可选 true，模块接手了精选频道（IPTV.m3u）里的这台：同组同名的精选频道条目
  *              在输出时收掉（精选列表的条目留给没升级的部署；channelMerger.dropSupersededFeatured）
  *
@@ -205,6 +219,8 @@
  * `xt:` 这个前缀格式是注册表层的事，模块不该知道。
  */
 import bilibiliLive from './bilibili-live/index.js'
+import yyLive from './yy-live/index.js'
+import huyaLive from './huya-live/index.js'
 import douyinLive from './douyin-live/index.js'
 import youtubeLive from './youtube-live/index.js'
 import asianLive from './asian-live/index.js'
@@ -240,7 +256,6 @@ import hbtv from './hbtv/index.js'
 import hkstv from './hkstv/index.js'
 import hnntv from './hnntv/index.js'
 import hntv from './hntv/index.js'
-import huyaLive from './huya-live/index.js'
 import ipanda from './ipanda/index.js'
 import jlntv from './jlntv/index.js'
 import jlntvScenic from './jlntv/scenic.js'
@@ -257,6 +272,7 @@ import livechina from './livechina/index.js'
 import lotustv from './lotustv/index.js'
 import meizhouHakka from './meizhou-hakka/index.js'
 import mgtv from './mgtv/index.js'
+import radioModules from './radio/index.js'
 import migu from './migu/index.js'
 import ningbo from './ningbo/index.js'
 import ningde from './ningde/index.js'
@@ -292,7 +308,7 @@ import overseas from './overseas/index.js'
 export const MODULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 // proxyHosts 的每一项：小写域名后缀，至少两段，不带协议、端口、路径、通配符
 const PROXY_HOST_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/
-export const MODULE_CATEGORIES = new Set(['account', 'live', 'standard', 'overseas'])
+export const MODULE_CATEGORIES = new Set(['account', 'live', 'standard', 'radio', 'overseas'])
 
 const MODULES = [
   // 顺序即后台展示顺序，也是 channelMerger 的合并顺序（先到的分组优先保留）
@@ -305,9 +321,10 @@ const MODULES = [
   asianLive,
   bilibiliLive,
   douyinLive,
-  youtubeLive,
   huyaLive,
+  youtubeLive,
   douyuLive,
+  yyLive,
   websports,
   anhui,
   beijing,
@@ -378,6 +395,7 @@ const MODULES = [
   shandongCounties,
   // 市县台（广电云，按省拆成 20 个模块）跟在各省级、地市模块之后：并进同省分组时排在省台、市台后面
   ...guangdianyunModules,
+  ...radioModules,
   // 海外频道排最后：并进体育、文旅等现有分组时，跟在各台官方频道后面
   redbull,
   xumo,
@@ -433,8 +451,17 @@ export function validateModule(module) {
   if (module.channelHlsModeForConfig != null && typeof module.channelHlsModeForConfig !== 'function') {
     throw new Error(`抓取模块 ${module.id} 的 channelHlsModeForConfig 必须是函数`)
   }
+  if (module.forwardsMediaForConfig != null && typeof module.forwardsMediaForConfig !== 'function') {
+    throw new Error(`抓取模块 ${module.id} 的 forwardsMediaForConfig 必须是函数`)
+  }
+  if (module.compatRelay != null && typeof module.compatRelay !== 'boolean') {
+    throw new Error(`抓取模块 ${module.id} 的 compatRelay 必须是布尔值`)
+  }
   if (module.relayProxyCompatible != null && typeof module.relayProxyCompatible !== 'boolean') {
     throw new Error(`抓取模块 ${module.id} 的 relayProxyCompatible 必须是布尔值`)
+  }
+  if (module.compatProxy != null && typeof module.compatProxy !== 'boolean') {
+    throw new Error(`抓取模块 ${module.id} 的 compatProxy 必须是布尔值`)
   }
   if (module.resolveBurstGuard != null && typeof module.resolveBurstGuard !== 'boolean') {
     throw new Error(`抓取模块 ${module.id} 的 resolveBurstGuard 必须是布尔值`)

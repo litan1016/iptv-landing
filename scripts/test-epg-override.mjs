@@ -10,7 +10,7 @@
  * 5. 后台接口能存取这个开关，默认关；
  * 6. 官方让出来的频道只由此刻还有节目的勾选源写，某个勾选源停更的留给后面的源补；官方本来没有的频道勾不勾都照常补。
  *
- * 全程离线：源不到期只读缓存。
+ * 全程离线：源的下载时间晚于本轮开始（本轮已下过），只读缓存。
  *
  * 运行： node scripts/test-epg-override.mjs   （或 npm test）
  */
@@ -41,10 +41,10 @@ const seedCache = (name, index, xml) => {
   mkdirSync(join(DATA_DIR, 'epg-cache'), { recursive: true })
   writeFileSync(join(DATA_DIR, 'epg-cache', `${name}_${index}.xml`), gzipSync(Buffer.from(xml, 'utf-8')))
 }
-// 不到期：只读缓存、不联网
+// 本轮已下过（下载时间晚于本轮开始）：只读缓存、不联网
 const source = overrides => ({
   name: '源', url: 'https://example.invalid/e.xml', enabled: true, format: 'auto',
-  refreshInterval: 720, priority: 10, lastUpdated: new Date().toISOString(), lastStatus: 'ok',
+  priority: 10, lastUpdated: new Date(Date.now() + 3600e3).toISOString(), lastStatus: 'ok',
   ...overrides,
 })
 
@@ -106,8 +106,10 @@ await checkAsync('外部源之间：勾了的排在最前，哪怕 priority 数�
   seedCache('普通源', 1, xml([['1', '甘肃卫视', '普通源·甘肃', '20260925190000', '20260925193000']]))
   const bak = join(DATA_DIR, 'playback.xml.bak')
   writeFileSync(bak, '<tv>\n')
-  const result = await aggregateExternalEpg(bak, ['甘肃卫视'], new Set(), { now: NOW })
+  const sourceById = new Map()
+  const result = await aggregateExternalEpg(bak, ['甘肃卫视'], new Set(), { now: NOW, sourceById })
   assert.equal(result.appended, 1)
+  assert.equal(sourceById.get('甘肃卫视'), '外部 EPG · 优先源')
   const out = readFileSync(bak, 'utf-8')
   assert.match(out, /优先源·甘肃/)
   assert.doesNotMatch(out, /普通源·甘肃/)
@@ -158,10 +160,12 @@ await checkAsync('模块节目单把让出来的频道跳过', async () => {
       async programmes(key) { return [{ title: `${key} 官方节目`, start: NOW, stop: NOW + 1800000 }] },
     },
   }
+  const sourceById = new Map()
   const result = await appendModuleEpg(bak, [
     { ref: 'fake-1', name: '甘肃卫视' },
     { ref: 'fake-2', name: '甘肃少儿' },
-  ], new Set(), { now: NOW, resolveModule: () => fake, skipKeys: new Set([normalizeKey('甘肃卫视')]) })
+  ], new Set(), { now: NOW, sourceById, resolveModule: () => fake, skipKeys: new Set([normalizeKey('甘肃卫视')]) })
+  assert.deepEqual([...sourceById], [['甘肃少儿', '假模块']])
   assert.deepEqual(result, { appended: 1, failed: 0 })
   const out = readFileSync(bak, 'utf-8')
   assert.match(out, /se 官方节目/)

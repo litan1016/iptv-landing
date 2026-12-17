@@ -1,6 +1,9 @@
 import http from "node:http"
 import { localRequestHandlerFor, registerRefResolver, resolverFor, shutdownModules } from './extractors/registry.js'
+import { playbackRef, playbackSnapshot, recordRoute, recordFailure } from './utils/playbackDiagnostics.js'
 import { pipeFlv } from './utils/flvProxy.js'
+import { requiredProxyFetch } from './utils/outboundProxy.js'
+import { serveRadioMode, customRadioFetch } from './utils/radioPlayback.js'
 import { sendLocalMediaResponse } from './utils/localMediaResponse.js'
 import { readFileSync, mkdirSync, existsSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
@@ -9,6 +12,7 @@ import { adminPath, host, pass, port, programInfoUpdateInterval, token, userId, 
 import { getDateTimeStr } from "./utils/time.js";
 import update, { getLastPlaybackBuiltAt, localLogosFingerprint } from "./utils/updateData.js";
 import { epgBuiltToday, scheduleDailyEpgRefresh } from "./utils/dailyEpgRefresh.js";
+import { resolveUpdateIntervalHours } from "./utils/updateInterval.js";
 import { printBlue, printGreen, printGrey, printMagenta, printRed, printYellow } from "./utils/colorOut.js";
 import { channel, interfaceStr, fetchManifestDirect, rewriteManifest, inlineResolvedManifest } from "./utils/appUtils.js";
 import { toProxyManifest, lookup as lookupProxyTarget, pipeUpstream, probeUpstream, fetchNested, manifestCooling, markManifestResult } from "./utils/hlsProxy.js";
@@ -25,15 +29,16 @@ import { getChannelsAPI, getExternalSourcesAPI, saveExternalSourcesAPI,
          addExternalSourceAPI, removeExternalSourceAPI, updateExternalSourceAPI,
          setExternalSourceM3u8API, importSubscriptionAPI, parseLocalContentAPI,
          uploadLogoAPI, removeLogoAPI, copyChannelToGroupsAPI, getBuiltInSourcesAPI } from "./utils/adminAPI.js";
-import { getEpgSourcesAPI, setEpgEnabledAPI, addEpgSourceAPI, updateEpgSourceAPI,
+import { getEpgSourcesAPI, setEpgEnabledAPI, setOfficialEpgModuleAPI, addEpgSourceAPI, updateEpgSourceAPI,
          removeEpgSourceAPI, expireEpgSourcesAPI } from "./utils/epgSourcesAPI.js";
 import { userManager, viewerIp } from "./utils/userManager.js";
 import { authFailLogLine } from "./utils/authFailLog.js";
-import { getUsersAPI, addUserAPI, updateUserAPI, removeUserAPI, regenUserTokenAPI } from "./utils/usersAPI.js";
+import { getUsersAPI, addUserAPI, updateUserAPI, removeUserAPI, regenUserTokenAPI, setUserTokenAPI } from "./utils/usersAPI.js";
 import { getAlertsAPI, getAlertTracker, postAlertsAPI } from "./utils/alerts.js";
 import { getNotifyAPI, postNotifyAPI, getNotifier } from "./utils/notify.js";
-import { getAliasesAPI, setAliasRuleAPI, removeAliasRuleAPI } from "./utils/aliasesAPI.js";
-import { getGroupRulesAPI, setGroupRuleAPI, removeGroupRuleAPI, moveGroupRuleAPI } from "./utils/groupRulesAPI.js";
+import { getAliasesAPI, setAliasRuleAPI, removeAliasRuleAPI, toggleAliasRuleAPI } from "./utils/aliasesAPI.js";
+import { getGroupRulesAPI, setGroupRuleAPI, removeGroupRuleAPI, moveGroupRuleAPI, toggleGroupRuleAPI } from "./utils/groupRulesAPI.js";
+import { getNameSuffixAPI, setNameSuffixAPI, previewNameSuffixes } from "./utils/nameSuffixAPI.js";
 import { getSystemConfigAPI, saveSystemConfigAPI, testProxyAPI } from "./utils/systemConfigAPI.js";
 import { exportConfigAPI, importConfigAPI } from "./utils/configBackupAPI.js";
 import { readConfig, saveConfig, parseInterfaceTxt, collectGroupConflicts, applyConfig,
@@ -47,13 +52,18 @@ import { cleanUserAgent, userAgentOf } from "./utils/channelOpts.js";
 import { SYSTEM_ASSET_PATHS, readAnnouncementAsset } from "./utils/announcement.js";
 import { cleanCoreDumps } from "./utils/coreDumpCleanup.js";
 import { proxiedPublicBase } from "./utils/publicOrigin.js";
-import { handleHongguo, isHongguoPath, shutdownHongguo } from './modules/hongguo/index.js'
+import { wantsHtml, renderAccessDeniedPage } from "./utils/accessDeniedPage.js";
+import { checkForUpdate } from "./utils/updateCheck.js";
+import { removeRetiredData } from "./utils/retiredData.js";
 
 // 自定义源「经网络代理转发」的播放引用（${replace}/proxy/cp-<hex>.m3u8）：不是抓取模块，挂到 resolverFor 上
-registerRefResolver(createCustomProxyResolver({
+const customProxyResolver = createCustomProxyResolver({
   getChannels: () => externalSourceManager.proxiedChannels(),
+  // 后台网页播放自定义源频道时由服务器转发（/proxy/web.m3u8，见下方路由）
+  getWebChannels: () => externalSourceManager.webPlaybackChannels(),
   getVersion: () => externalSourceManager.revision,
-}))
+})
+registerRefResolver(customProxyResolver)
 
 // 全代理/兼容模式（issue #98）的服务端可观测性。上一版的日志设计在实战里分不清三种情况
 // （首行不带分片数、每 pid 每分钟一行会让 curl 与播放器互吞对方的行、分片 404 与上游失败全静默），
@@ -259,6 +269,16 @@ let sourceIdsHealAttempted = false
 // 节目单的 gzip 版本，文件没变就复用（utils/gzipResponse.js）
 const gzipPlayback = createGzipFileCache()
 
+// 未带访问密码时给浏览器看的 403 提示页（utils/accessDeniedPage.js）
+function sendAccessDenied(res, formats) {
+  res.writeHead(403, {
+    'Content-Type': 'text/html;charset=UTF-8',
+    'Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex, nofollow',
+  })
+  res.end(renderAccessDeniedPage({ formats }))
+}
+
 /**
  * 请求处理主体。
  *
@@ -333,8 +353,7 @@ async function handleRequest(req, res) {
   if (routePath === `/${adminPath}`) {
     if (!passAuthed) {
       printRed(`管理后台访问需要密码，已拒绝未授权访问`)
-      res.writeHead(403, { 'Content-Type': 'text/html;charset=UTF-8' });
-      res.end(`<html><body><p>访问需要密码，请使用正确的密码路径访问管理后台。</p><p>格式: <code>/你的密码/${adminPath}</code></p></body></html>`);
+      sendAccessDenied(res, [{ label: '管理后台', path: `/你的密码/${adminPath}` }])
       return
     }
     // 返回管理页面
@@ -348,11 +367,6 @@ async function handleRequest(req, res) {
       res.end('Admin page not found');
       printRed("管理页面文件不存在")
     }
-    return
-  }
-
-  if (isHongguoPath(routePath)) {
-    await handleHongguo(req, res, routePath, { adminPath, accessPrefix, passAuthed, userAuthed })
     return
   }
 
@@ -374,8 +388,7 @@ async function handleRequest(req, res) {
   // 播放器页面路由（支持 /player 和 /密码/player）
   if (routePath === '/player') {
     if (!passAuthed) {
-      res.writeHead(403, { 'Content-Type': 'text/html;charset=UTF-8' });
-      res.end(`<html><body><p>访问需要密码，请使用正确的密码路径访问。</p><p>格式: <code>/你的密码/player</code></p></body></html>`);
+      sendAccessDenied(res, [{ label: '播放器', path: '/你的密码/player' }])
       return
     }
     try {
@@ -401,12 +414,23 @@ async function handleRequest(req, res) {
       return
     }
 
+    if (routePath === '/api/playback-diagnostics' && method === 'GET') {
+      const ref = playbackRef(new URLSearchParams(url.split('?')[1]).get('ref'))
+      res.writeHead(ref ? 200 : 400, { 'Content-Type': 'application/json;charset=UTF-8', 'Cache-Control': 'no-store' })
+      if (!ref) return res.end(JSON.stringify({ success: false }))
+      const owner = resolverFor(ref)
+      const config = owner?.configSchema ? getModuleConfig(owner.id) : {}
+      return res.end(JSON.stringify({ success: true, data: playbackSnapshot(ref, owner, config) }))
+    }
+
     if (routePath === '/api/channels' && method === 'GET') {
       printBlue("API: 获取频道列表")
       const result = await getChannelsAPI()
       printGreen(`API: 返回 ${result.success ? result.data.length : 0} 个分组`)
       res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });
-      res.end(JSON.stringify(result.success ? result.data : []));
+      const groups = result.success ? result.data : []
+      const groupsOnly = /[?&]groupsOnly=1(?:&|$)/.test(url)
+      res.end(JSON.stringify(groupsOnly ? groups.map(({ name }) => ({ name })) : groups));
       return
     }
 
@@ -519,7 +543,7 @@ async function handleRequest(req, res) {
         let result
 
         if (data.action === 'save') {
-          result = await saveExternalSourcesAPI(data.sources)
+          result = await saveExternalSourcesAPI(data.sources, data.detectDirectIndex)
         } else if (data.action === 'add') {
           result = addExternalSourceAPI(data.source)
         } else if (data.action === 'remove') {
@@ -544,7 +568,9 @@ async function handleRequest(req, res) {
             const channels = []
             // 开了「经网络代理转发」且有生效代理：会由服务器转发的频道也经代理探，否则全被误判失效
             const viaProxy = sourceUsesProxy(src) && Boolean(outboundProxyUrl())
-            const probeFetch = url => (viaProxy && proxiableUrl(url) ? { fetchImpl: customSourceFetch } : {})
+            const strictWebProxy = sourceUsesProxy(src) && Boolean(src.webUrl) && src.mode !== 'subscription'
+            const probeFetch = url => strictWebProxy ? { fetchImpl: requiredProxyFetch }
+              : (viaProxy && proxiableUrl(url) ? { fetchImpl: customSourceFetch } : {})
             if (src.mode === 'subscription' && Array.isArray(src.parsedChannels)) {
               // 按播放器会发的 UA 探：频道自带的优先，其次订阅源里填的（issue #170）
               const sourceUa = cleanUserAgent(src.userAgent)
@@ -592,6 +618,7 @@ async function handleRequest(req, res) {
         let result
         switch (data.action) {
           case 'setEnabled': result = setEpgEnabledAPI(data.enabled); break
+          case 'setOfficialModule': result = setOfficialEpgModuleAPI(data.id, data.enabled); break
           case 'add': result = addEpgSourceAPI(data.source); break
           case 'update': result = updateEpgSourceAPI(data.index, data.fields || {}); break
           case 'remove': result = removeEpgSourceAPI(data.index); break
@@ -674,6 +701,7 @@ async function handleRequest(req, res) {
           case 'update': result = updateUserAPI(data.id, data.fields || {}); break
           case 'remove': result = removeUserAPI(data.id); break
           case 'regenToken': result = regenUserTokenAPI(data.id); break
+          case 'setToken': result = setUserTokenAPI(data.id, data.token); break
           default: result = { success: false, message: '未知操作' }
         }
         res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json;charset=UTF-8' });
@@ -701,6 +729,7 @@ async function handleRequest(req, res) {
         switch (data.action) {
           case 'setRule': result = setAliasRuleAPI(data.canonical, data.aliases); break
           case 'removeRule': result = removeAliasRuleAPI(data.canonical); break
+          case 'toggleRule': result = toggleAliasRuleAPI(data.canonical, data.enabled); break
           default: result = { success: false, message: '未知操作' }
         }
         res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json;charset=UTF-8' });
@@ -725,12 +754,38 @@ async function handleRequest(req, res) {
         const data = JSON.parse(await readBody(req))
         let result
         switch (data.action) {
-          case 'setRule': result = setGroupRuleAPI(data.group, data.keywords); break
+          case 'setRule': result = setGroupRuleAPI(data.group, data.keywords, data.sortByKeywords, data.groupKeywords); break
           case 'removeRule': result = removeGroupRuleAPI(data.group); break
           case 'moveRule': result = moveGroupRuleAPI(data.group, data.direction); break
+          case 'toggleRule': result = toggleGroupRuleAPI(data.group, data.enabled); break
           default: result = { success: false, message: '未知操作' }
         }
         res.writeHead(result.success ? 200 : 500, { 'Content-Type': 'application/json;charset=UTF-8' });
+        res.end(JSON.stringify(result));
+      } catch (error) {
+        res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' });
+        res.end(JSON.stringify({ success: false, message: error.message }));
+      }
+      return
+    }
+
+    // 去掉名称后缀（频道别名页）：GET/POST 都带上按当前频道算的预览，后台显示「哪些名字会变、变成什么」
+    if (routePath === '/api/name-suffix-rules' && (method === 'GET' || method === 'POST')) {
+      try {
+        const data = method === 'POST' ? JSON.parse(await readBody(req)) : null
+        let result
+        if (!data) result = getNameSuffixAPI()
+        else if (data.action === 'set') result = setNameSuffixAPI(data.suffixes)
+        else if (data.action === 'preview') result = { success: true, data: data.suffixes }
+        else result = { success: false, message: '未知操作' }
+        if (result.success) {
+          // 默认没有后缀规则，打开后台无需为一次空预览解析整份播放列表。
+          const names = result.data?.length
+            ? parseInterfaceTxt({ withStatus: false }).flatMap(group => group.channels.map(channel => channel.name))
+            : []
+          result.preview = previewNameSuffixes(names, result.data)
+        }
+        res.writeHead(result.success ? 200 : 400, { 'Content-Type': 'application/json;charset=UTF-8' });
         res.end(JSON.stringify(result));
       } catch (error) {
         res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' });
@@ -791,6 +846,7 @@ async function handleRequest(req, res) {
           case 'youtubeAdd':
           case 'youtubeRemove':
           case 'youtubeStatus':
+          case 'youtubeCookies':
           case 'youtubeRuntime':
             result = await youtubeSubscriptionAPI(data)
             break
@@ -842,8 +898,9 @@ async function handleRequest(req, res) {
         // 抓取模块的源一律列出：总开关已退休，每个模块的启用状态由它自己的开关决定，
         // 而这份清单是「配置档 ↔ 源」的绑定用的，与模块此刻开没开无关
         //（关掉的模块不出频道，但绑定关系要留着，开回来才不用重设）。
+        // category / county 给配置档的「选源」弹窗分节；sourceEnabled 只用来标「未开启」，不影响绑定
         for (const s of getExtractorManager().listSourceIds()) {
-          sources.push({ id: s.id, name: s.name, type: 'extractor', sourceEnabled: true })
+          sources.push({ id: s.id, name: s.name, type: 'extractor', category: s.category, county: s.county, sourceEnabled: s.enabled !== false })
         }
         const profiles = listProfiles()
         const disabled = {}
@@ -864,9 +921,24 @@ async function handleRequest(req, res) {
       try {
         const data = JSON.parse(await readBody(req))
         const pid = (typeof data.profileId === 'string' && data.profileId) ? data.profileId : 'default'
-        const sid = typeof data.sourceId === 'string' ? data.sourceId.trim() : ''
+        // 两种写法：{ sourceId, enabled } 改一个（源表单里的勾选行）；
+        // { set: { 源id: true/false, ... } } 一次改一批（配置档的「选源」弹窗：全选 / 全不选后一次保存）
+        const changes = new Map()
+        if (data.set && typeof data.set === 'object' && !Array.isArray(data.set)) {
+          for (const [id, on] of Object.entries(data.set)) {
+            if (typeof on !== 'boolean') {
+              res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' });
+              res.end(JSON.stringify({ success: false, message: '开关值要是 true / false' }));
+              return
+            }
+            changes.set(String(id).trim(), on)
+          }
+        } else {
+          changes.set(typeof data.sourceId === 'string' ? data.sourceId.trim() : '', data.enabled !== false)
+        }
         // 格式校验：只接受已知形态的源 id（migu / bi: 内置 / ext: 外部 / xt: 抓取模块），防任意字符串入配置落盘
-        if (!/^(migu|bi:[\w.-]{1,64}|ext:[\w.-]{1,64}|xt:[\w.-]{1,64})$/.test(sid)) {
+        const badId = [...changes.keys()].find(sid => !/^(migu|bi:[\w.-]{1,64}|ext:[\w.-]{1,64}|xt:[\w.-]{1,64})$/.test(sid))
+        if (!changes.size || changes.size > 1000 || badId !== undefined) {
           res.writeHead(400, { 'Content-Type': 'application/json;charset=UTF-8' });
           res.end(JSON.stringify({ success: false, message: 'sourceId 无效' }));
           return
@@ -878,10 +950,9 @@ async function handleRequest(req, res) {
         }
         const cfg = readConfig(pid)
         let list = Array.isArray(cfg.disabledSources) ? cfg.disabledSources.slice() : []
-        if (data.enabled === false) {
-          if (!list.includes(sid)) list.push(sid)
-        } else {
-          list = list.filter(x => x !== sid)
+        for (const [sid, on] of changes) {
+          if (on) list = list.filter(x => x !== sid)
+          else if (!list.includes(sid)) list.push(sid)
         }
         if (list.length > 500) list = list.slice(-500)   // 上限兜底，防配置膨胀
         cfg.disabledSources = list
@@ -991,34 +1062,14 @@ async function handleRequest(req, res) {
         const pkg = require('./package.json')
         const currentVersion = pkg.version
 
-        const rawUrl = 'https://raw.githubusercontent.com/akiralereal/iptv/main/package.json'
-
-        let remotePkg = null
-        let lastError = null
-        for (const transform of GITHUB_RAW_MIRRORS) {
-          const targetUrl = transform(rawUrl)
-          const controller = new AbortController()
-          const timer = setTimeout(() => controller.abort(), 5000)
-          try {
-            const resp = await fetch(targetUrl, {
-              headers: { 'User-Agent': 'iptv-update-checker' },
-              signal: controller.signal
-            })
-            clearTimeout(timer)
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-            remotePkg = await resp.json()
-            break
-          } catch (e) {
-            clearTimeout(timer)
-            lastError = e
-            // 单个镜像失败属正常回退（会自动尝试下一个），用黄色警告；全部失败才在下方标红
-            printYellow(`镜像 ${targetUrl} 失败，尝试下一个: ${e.message}`)
-          }
-        }
-        if (!remotePkg) throw lastError || new Error('所有镜像均不可用')
-
-        const latestVersion = remotePkg.version
-        const hasUpdate = latestVersion !== currentVersion
+        const { latestVersion, hasUpdate } = await checkForUpdate(currentVersion, {
+          rawUrl: 'https://raw.githubusercontent.com/akiralereal/iptv/main/package.json',
+          mirrors: GITHUB_RAW_MIRRORS,
+          fetchImpl: fetch,
+          // 单个镜像失败属正常回退（会自动尝试下一个），用黄色警告；全部失败才在下方标红
+          onMirrorError: (url, e) => printYellow(`镜像 ${url} 失败，尝试下一个: ${e.message}`),
+          onStaleMirror: (url, version) => printYellow(`镜像 ${url} 返回旧版本 ${version}（缓存未过期），尝试下一个`),
+        })
 
         res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' })
         res.end(JSON.stringify({ success: true, currentVersion, latestVersion, hasUpdate }))
@@ -1125,7 +1176,16 @@ async function handleRequest(req, res) {
       client: { ip: viewerIp(req.socket?.remoteAddress, headers['x-forwarded-for']), ua: headers['user-agent'] },
     })
     if (line) printRed(line)
-    res.writeHead(403, { 'Content-Type': 'application/json;charset=UTF-8' });
+    // 浏览器打开给一张提示页（#281）；播放器照旧拿纯文字，会当失败说明显示
+    if (wantsHtml(method, headers)) {
+      sendAccessDenied(res, [
+        { label: '订阅地址', path: '/你的密码/m3u' },
+        // 改过后台路径的不在这里写出来，免得未授权访问的人看到
+        { label: '管理后台', path: adminPath === 'admin' ? '/你的密码/admin' : '/你的密码/你设的后台路径' },
+      ])
+      return
+    }
+    res.writeHead(403, { 'Content-Type': 'text/plain;charset=UTF-8' });
     res.end(`身份认证失败`);
     return
   }
@@ -1238,6 +1298,66 @@ async function handleRequest(req, res) {
     routeUrl += url.substring(queryIndex)
   }
 
+  // 后台网页播放自定义源频道：/proxy/web.m3u8?u=<频道原地址>（utils/customSourceProxy.js 的 web 模式）。
+  // 第三方地址多数不给网页跨域许可，后台页面和独立播放页拿原地址来问，这里换成该频道的固定引用，
+  // 接着走下面的全代理路由，清单和分片都由服务器转发。
+  // 只认用户自己源里已有的地址，不是谁给个地址都替它取；只给站长密码（后台页面用的就是它），
+  // 用户令牌不放行——令牌只该拿到分给它的那份内容。
+  // 必须排在 relay / 分片 / proxy 这几条路由之前：u 里的原地址若没编码，可能正好长得像它们的路径。
+  let webPlayback = false
+  const webEntry = routeUrl.match(/^([^?]*)\/proxy\/web\.m3u8\?(.*)$/i)
+  if (webEntry) {
+    const ref = passAuthed && !userAuthed
+      ? customProxyResolver.webRefFor(new URLSearchParams(webEntry[2]).get('u') || '')
+      : ''
+    if (!ref) {
+      res.writeHead(404, { 'Content-Type': 'text/plain;charset=UTF-8', 'Cache-Control': 'no-store' })
+      res.end('这个地址不在已启用的自定义源里')
+      return
+    }
+    webPlayback = true
+    routeUrl = `${webEntry[1]}/proxy/${ref}.m3u8`
+  }
+
+  // 广播可能是连续音频，不能把每个入口都当成 HLS 清单。只接受已登记的频道引用。
+  const webProxy = routeUrl.split('?')[0].match(/\/(relay|proxy)\/cp-([a-f0-9]{16})\.m3u8$/)
+  if (webProxy) {
+    const ref = 'cr-' + webProxy[2]
+    const source = externalSourceManager.radioSource(ref)
+    if (source?.requireProxy) {
+      await serveRadioMode(req, res, { ref, source, mode: webProxy[1] })
+      return
+    }
+  }
+  const ordinaryRadio = routePath.match(/^(\/(?:[^/]+\/[^/]+\/)?)(radio-[\w-]+)$/)
+  if (ordinaryRadio) {
+    const owner = resolverFor(ordinaryRadio[2])
+    const ref = ordinaryRadio[2]
+    const useProxy = owner?.category === 'radio' && getModuleConfig(owner.id).useProxy === true
+    if (useProxy || owner?.backupRef?.(ref)) {
+      const extension = owner.radioExtension(ref)
+      const mode = useProxy ? 'proxy/' : 'relay/'
+      res.writeHead(302, { Location: accessPrefix + ordinaryRadio[1] + mode + ref + (extension ? '.' + extension : ''),
+        'Cache-Control': 'no-store' })
+      res.end()
+      return
+    }
+  }
+  const radioEntry = routePath.match(/^(?:\/[^/]+\/[^/]+)?\/(relay|proxy)\/(radio-[\w-]{1,57}|cr-[0-9a-f]{16})(?:\.(m3u8|aac|mp3|m4a|ogg|opus|wav|flac))?$/i)
+  if (radioEntry) {
+    const [, mode, ref, extension] = radioEntry
+    const module = resolverFor(ref)
+    const source = ref.startsWith('cr-') && externalSourceManager.radioSource(ref)
+    if (!source && (module?.category !== 'radio' || !getExtractorManager().isModuleEnabled(module))) {
+      res.writeHead(404)
+      res.end('该广播频道未启用')
+      return
+    }
+    await serveRadioMode(req, res, { ref, module, source, mode, extension,
+      config: module ? getModuleConfig(module.id) : {} })
+    return
+  }
+
   // 清单直出兼容模式（issue #98）：/relay/<pid> 的 relay 段必须在下方「/userId/token」
   // 两段解析之前剥掉，否则会被误当成账号注入前缀（relay 当 userId、pid 当 token）返回订阅内容。
   // 支持前面带账号注入段的组合（/userId/token/relay/<pid>），剥掉 relay 段、其余原样保留。
@@ -1285,12 +1405,15 @@ async function handleRequest(req, res) {
       return
     }
     const owner = resolverFor(target.pid)
-    if (owner?.playbackRequiresEnabled && !getExtractorManager().isModuleEnabled(owner)) {
+    const isCustomRadio = target.pid.startsWith('cr-')
+    const radioSource = isCustomRadio && externalSourceManager.radioSource(target.pid)
+    if ((isCustomRadio && !radioSource) ||
+        ((owner?.playbackRequiresEnabled || owner?.category === 'radio') && !getExtractorManager().isModuleEnabled(owner))) {
       res.writeHead(404)
       res.end()
       return
     }
-    const fetchMedia = owner?.fetchProxyMedia
+    const fetchMedia = radioSource ? customRadioFetch(radioSource) : owner?.fetchProxyMedia
       ? (url, options) => owner.fetchProxyMedia(target.pid, getModuleConfig(owner.id), url, options)
       : undefined
     if (method === "HEAD") {
@@ -1326,6 +1449,7 @@ async function handleRequest(req, res) {
       }
       // 子清单取回失败时不能落到下方分片透传：那会把未改写的清单（内含 CDN 相对路径）
       // 原样 pipe 给播放器——正是上面注释声明必须避免的形态。回 502 让播放器重试。
+      recordFailure(target.pid, '子清单')
       printYellow(`嵌套子清单取回失败，回 502: ${new URL(target.url).host}`)
       res.writeHead(502, { 'Content-Type': 'text/plain;charset=UTF-8' })
       res.end('上游子清单获取失败')
@@ -1334,6 +1458,9 @@ async function handleRequest(req, res) {
     noteProxySegment(target.pid, req)
     const started = Date.now()
     const result = await pipeUpstream(target.url, req, res, target.transform, target.upstreamHeaders, target.upstreamFamily, fetchMedia)
+    if (!result.ok && result.error !== '客户端提前断开' && (result.error || result.status >= 400)) {
+      recordFailure(target.pid, '媒体分片', result.error || 'HTTP ' + result.status)
+    }
     logProxySegmentResult(target.pid, req, result, Date.now() - started)
     return
   }
@@ -1355,6 +1482,11 @@ async function handleRequest(req, res) {
   const localMediaPath = routeUrl.split('?')[0]
   const localMediaModule = localRequestHandlerFor(localMediaPath)
   if (localMediaModule) {
+    if (localMediaModule.playbackRequiresEnabled && !getExtractorManager().isModuleEnabled(localMediaModule)) {
+      res.writeHead(404)
+      res.end()
+      return
+    }
     const local = await localMediaModule.handleLocalRequest({
       path: localMediaPath,
       // 带查询串的原始路由（弹幕接口要 ?cursor= / ?part=）；path 仍是去掉查询串的
@@ -1362,12 +1494,19 @@ async function handleRequest(req, res) {
       method,
       headers,
       accessPrefix,
+      // 入口带没带 /relay/（已在上面剥掉）：虎牙标准版订阅走 /relay/、要落到模块 resolve，不由本机路由接手
+      relay: relayMode,
       config: getModuleConfig(localMediaModule.id),
       selfBase: `${originOf(req)}${accessPrefix}`,
       // 客户端身份：模块在「要启动高成本本地会话」前过批量探测防护用，见 utils/clientScanGuard.js
       client: clientOf(req),
     })
     if (local) {
+      if (method === 'GET') {
+        const ref = localMediaPath.slice(1)
+        if (local.status >= 400) recordFailure(ref, '本机媒体', 'HTTP ' + local.status)
+        else recordRoute(ref, '本机媒体服务')
+      }
       await sendLocalMediaResponse(res, method, local)
       return
     }
@@ -1404,6 +1543,14 @@ async function handleRequest(req, res) {
     urlToken = migu.token || ""
   }
 
+  // .m3u 是订阅文件名。未知文件不交给频道解析或通用 HEAD 探测。
+  const routeUrlPath = routeUrl.split('?')[0]
+  if (routeUrlPath.endsWith('.m3u') && routeUrlPath !== '/interface.m3u') {
+    res.writeHead(404)
+    res.end()
+    return
+  }
+
   // OPTIONS 与 HEAD 一律本地回答，绝不触发上游解析链。
   //
   // 播放器打开订阅时会把里面每个频道逐一探活一遍（APTV 实测：约 2 秒内 HEAD 了 29 个频道）。
@@ -1416,7 +1563,10 @@ async function handleRequest(req, res) {
   // 长度本就在变，HEAD 报的值与随后 GET 的必然对不上，为这个达不到的准确性付整条解析链
   // 的代价并不划算。
   if (method === "OPTIONS" || method === "HEAD") {
-    const streamType = resolverFor(routeUrl.split('?')[0].replace(/^\//, ''))?.streamType
+    const probePath = routeUrl.split('?')[0]
+    const owner = resolverFor(probePath.slice(1))
+    const streamType = owner?.streamType
+    const replay = owner?.hasReplayQuery?.(Object.fromEntries(new URLSearchParams(routeUrl.slice(probePath.length))))
     if (relayMode || proxyMode) {
       const client = clientOf(req)
       const kind = proxyMode ? '全代理' : '兼容'
@@ -1429,7 +1579,8 @@ async function handleRequest(req, res) {
     res.writeHead(200, {
       // 清单直出地址按 HLS 类型应答 HEAD 探测：部分播放器播放前先 HEAD 判断类型，
       // 回 application/json 会被判定「不可播放」（issue #98）
-      'Content-Type': (relayMode || proxyMode) ? 'application/vnd.apple.mpegurl' : streamType === 'flv' ? 'video/x-flv' : 'application/json;charset=UTF-8',
+      'Content-Type': (relayMode || proxyMode || replay) ? 'application/vnd.apple.mpegurl' : streamType === 'flv' ? 'video/x-flv'
+        : 'application/json;charset=UTF-8',
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
       'Access-Control-Allow-Headers': '*'
@@ -1449,21 +1600,20 @@ async function handleRequest(req, res) {
   }
 
   // /interface.m3u 是 /m3u 的别名：内容相同，只为带 .m3u 后缀——某些客户端（如飞牛影视）按后缀校验订阅地址，/m3u 会被拒
-  const interfaceList = "/,/interface.txt,/interface.m3u,/m3u,/txt,/playback.xml"
-
-  // 去掉 query（含 ?profile=）后再做接口匹配/选盘；profile 走 profileParam 传入，回看/EPG 自动沿用同一 base
-  const routeUrlPath = routeUrl.split('?')[0]
+  const interfaceList = ["/", "/interface.txt", "/interface.m3u", "/m3u", "/txt", "/playback.xml"]
 
   // 接口
-  if (interfaceList.indexOf(routeUrlPath) !== -1) {
+  if (interfaceList.includes(routeUrlPath)) {
     // 用户绑定了档则用其绑定档（一人一内容），否则用 query 的 ?profile=
     const effectiveProfile = (currentUser && currentUser.profile) ? currentUser.profile : profileParam
     // 兼容版订阅（issue #98）：?relay=1 输出 /relay/<pid> 清单直出路径；?relay=2 输出
     // /proxy/<pid> 全代理路径（分片也经服务器转发）。其他取值按不开启处理。
     const relayParam = routeUrl.match(/[?&]relay=([12])(?:&|$)/)?.[1] || ''
+    // 回看兼容版（issue #265）：?catchup=shift 把咪咕回看模板换成 Kodi、IPTVnator 认的 shift 写法。其他取值按不开启处理
+    const catchupParam = /[?&]catchup=shift(?:&|$)/i.test(routeUrl) ? 'shift' : ''
     // 订阅拉取留痕（issue #98）：核心排查判据是「播放器拉订阅时带没带 ?relay=、是谁在拉」，
     // 此前这里零日志，App 二次拉订阅丢参数的场景完全无痕
-    printGrey(`订阅拉取: ${method} ${routeUrlPath}${relayParam ? `?relay=${relayParam}` : '（无 relay 参数）'}｜${clientOf(req).tag}`)
+    printGrey(`订阅拉取: ${method} ${routeUrlPath}${relayParam ? `?relay=${relayParam}` : '（无 relay 参数）'}${catchupParam ? `（catchup=${catchupParam}）` : ''}｜${clientOf(req).tag}`)
     // 节目单对所有人都是同一份文件，播放器接受 gzip 就给压缩过的（带上回看用的往日节目单后有 5 MB 多，
     // 压完一成不到）。压不了就走下面的老路原样发，不让节目单因为压缩取不到。
     if (routeUrlPath === "/playback.xml") {
@@ -1483,7 +1633,7 @@ async function handleRequest(req, res) {
         }
       }
     }
-    const interfaceObj = interfaceStr(routeUrlPath, headers, urlUserId, urlToken, effectiveProfile, accessPrefix, relayParam)
+    const interfaceObj = interfaceStr(routeUrlPath, headers, urlUserId, urlToken, effectiveProfile, accessPrefix, relayParam, catchupParam)
     if (interfaceObj.content == null) {
       interfaceObj.content = "获取失败"
     }
@@ -1508,10 +1658,12 @@ async function handleRequest(req, res) {
   const origin = relayMode ? originOf(req) : ''
   const result = await channel(routeUrl, urlUserId, urlToken, clientOf(req), {
     selfBase: origin ? `${origin}${accessPrefix}` : '',
+    web: webPlayback,
   })
 
-  // 结果异常
+  const diagRef = routeUrlPath.slice(1)
   if (result.code != 302) {
+    if (result.desc !== '地址格式错误') recordFailure(diagRef, '取流', result.desc)
 
     // silent：批量探测被本地拒绝，appUtils 已按客户端归并打过黄字；或模块已就同一原因记过一行（如 YouTube 出口被拦），不再逐条刷红
     if (!result.silent) printRed(result.desc)
@@ -1523,7 +1675,9 @@ async function handleRequest(req, res) {
   }
 
   if (result.streamType === 'flv') {
+    recordRoute(diagRef, 'FLV 服务器转发')
     const streamed = await pipeFlv(result.playURL, req, res, result.validateMediaUrl)
+    if (!streamed.ok && !streamed.disconnected) recordFailure(diagRef, 'FLV 媒体', streamed.error)
     if (!streamed.ok && !streamed.disconnected) printYellow(`FLV 直播 ${routeUrl.split('?')[0]}：${streamed.error}`)
     return
   }
@@ -1584,23 +1738,30 @@ async function handleRequest(req, res) {
         // 显式 Content-Length（避免 chunked 传输）：部分简易播放器的 HTTP 客户端对分块传输支持不佳
         'Content-Length': body.length,
       });
+      recordRoute(diagRef, proxyMode ? '全代理（清单与分片）' : '清单直出，分片直连')
       if (proxyMode) logProxyManifest(proxyPid, req, body.length)
       res.end(body)
       if (!proxyMode) logRelayManifest(routeUrl.split('?')[0].replace(/^\//, ''), req, manifest)
       return
     }
+    // 同频道每 5 秒一行——播放器失败后是 100ms 级别的连环重试，逐次打印只会淹没日志。
+    recordFailure(diagRef, '直播清单', manifestDiag.reason)
+    const logManifestFail = (outcome) => {
+      if (!logOncePer(`manifestfail|${failKey}`, 5 * 1000)) return
+      const reason = manifestDiag.reason ? `｜${manifestDiag.reason}` : ''
+      printYellow(`${outcome}: ${routeUrl.split('?')[0]}${reason}`)
+    }
     if (result.proxyHls) {
+      // 必须由服务器转发的频道不能回退 302：地址绑定服务器的出口或 UA，播放器直连只会被上游拒绝。
+      // 播放器那边只看得到 502，真正的上游原因写进日志（#244 以前这里不打日志）。
+      logManifestFail('全代理清单取回失败，回 502')
       res.writeHead(502, { 'Content-Type': 'text/plain;charset=UTF-8', 'Cache-Control': 'no-store' })
-      res.end('当前网络模式要求服务器转发媒体，但直播清单获取失败，请稍后重试')
+      res.end('服务器没取到直播清单（此频道须经服务器转发），请稍后重试')
       return
     }
     // 取清单失败（网络抖动/非 HLS 内容）：回退 302，能跟随跳转的播放器仍可播。
     // 打一行日志：不跟随跳转的播放器此时会播不了，用户排查时能从日志看出走了回退。
-    // 同频道每 5 秒一行——播放器失败后是 100ms 级别的连环重试，逐次打印只会淹没日志。
-    if (logOncePer(`manifestfail|${failKey}`, 5 * 1000)) {
-      const reason = manifestDiag.reason ? `｜${manifestDiag.reason}` : ''
-      printYellow(`清单直出取回失败，回退 302（不跟随跳转的播放器将无法播放）: ${routeUrl.split('?')[0]}${reason}`)
-    }
+    logManifestFail('清单直出取回失败，回退 302（不跟随跳转的播放器将无法播放）')
   }
 
   // 302 成功下发此前全程零日志（issue #98）：播放器拿着旧形态地址回退播放时服务端毫无痕迹。
@@ -1610,6 +1771,7 @@ async function handleRequest(req, res) {
     const pidPath = routeUrl.split('?')[0]
     if (logOncePer(`302|${pidPath}|${client.key}|${method}`, 60 * 1000)) printGrey(`302 跳转下发: ${method} ${pidPath}｜${client.tag}`)
   }
+  recordRoute(diagRef, '302 跳转后直连')
   res.writeHead(302, {
     'Content-Type': 'application/json;charset=UTF-8',
     location: result.playURL
@@ -1678,7 +1840,7 @@ function shutdownProcess() {
     // 守护进程的重启因为浏览器异常关闭而无限挂住。
     try { server.close() } catch { /* 尚未监听或已经关闭 */ }
     await Promise.race([
-      Promise.allSettled([shutdownModules(), shutdownHongguo()]),
+      shutdownModules(),
       new Promise(resolve => setTimeout(resolve, 8_000)),
     ])
     process.exit(0)
@@ -1713,7 +1875,12 @@ process.on('uncaughtException', (err) => {
 })
 
 server.listen(port, async () => {
-  const updateInterval = parseInt(programInfoUpdateInterval)
+  // 填错的间隔（0、小数、负数、非数字、太大）会让 setInterval 退成 1 毫秒，完整更新每毫秒并发
+  // 跑一次（issue #246）。按 1～168 小时兜住，没按配置走时打一行提示
+  const { hours: updateInterval, warning: updateIntervalWarning } = resolveUpdateIntervalHours(programInfoUpdateInterval)
+  if (updateIntervalWarning) printYellow(updateIntervalWarning)
+  // 已下线功能（红果短剧点播）留在数据目录里的登录会话和转码缓存，启动时删掉
+  removeRetiredData()
 
   // 用户令牌用量（最近访问 / 次数）节流落盘：内存累加，每 60 秒 flush 一次，避免每请求写磁盘
   setInterval(() => userManager.flushUsage(), 60 * 1000)
@@ -1730,13 +1897,23 @@ server.listen(port, async () => {
   // （文件名 + 修改时间，一次 readdir，几十个文件不到 1 毫秒）
   let logosFingerprint = localLogosFingerprint()
 
+  // 定时那轮和零点补刷都走这里，自己防重入：一轮没跑完（咪咕慢、源多）就撞上下一轮时，
+  // 两轮会同时重抓咪咕、同时写同一批文件
+  let fullUpdateRunning = false
   async function runFullUpdate() {
+    if (fullUpdateRunning) {
+      printYellow("上一轮完整更新尚未结束，跳过本次")
+      return
+    }
+    fullUpdateRunning = true
     try {
       await update(hours)
       playlistStale = false
     } catch (error) {
       console.log(error)
       printRed("更新失败")
+    } finally {
+      fullUpdateRunning = false
     }
   }
 

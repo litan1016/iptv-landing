@@ -28,6 +28,7 @@ notify-state.json
 extractors.json.corrupt
 built-in-sources-remote.json
 pe-cache.json
+/migu-danmaku-rooms.json
 # 央视频持久浏览器登录态（等同账号凭据，不进入仓库/JSON 配置备份）
 /yangshipin/
 /iqiyi-sports/
@@ -50,7 +51,7 @@ probe-report.md
 # Private iQiyi VOD account/progress/job state when DATA_DIR is the repository root
 /iqiyi-vod/
 
-# 红果短剧账号会话、设备会话和媒体缓存（mdataDir 未设置时）
+# 红果短剧（已下线）旧版留下的账号会话和媒体缓存（mdataDir 未设置时）；启动时会删，规则留着兜底
 /hongguo-vod/
 
 # 本地 YouTube 解析环境
@@ -58,3 +59,6 @@ probe-report.md
 
 # Python helper bytecode
 **/__pycache__/
+
+# YouTube account session in the default data directory
+/youtube-account/

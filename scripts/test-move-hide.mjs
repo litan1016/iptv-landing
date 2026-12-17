@@ -234,13 +234,14 @@ const planFns = new Function(`
   let myPlaylistConfig, myPlaylistOriginalData
   const isSystemAnnouncementGroup = g => g?.name === '公告'
   ${['isGroupHiddenByConfig', 'getCustomGroupNames', 'isCustomGroupName', 'setCustomGroupHidden',
-     'groupHidePlanItem', 'writeGroupHidePlan'].map(extract).join('\n')}
+     'groupHidePlanItem', 'writeGroupHidePlan', 'groupHideLeftoverChannels'].map(extract).join('\n')}
   return {
     planFor: (cfg, data, names) => {
       myPlaylistConfig = cfg; myPlaylistOriginalData = data
       return names.map(name => groupHidePlanItem({ name, channels: [] }))
     },
     writeGroupHidePlan,
+    groupHideLeftoverChannels,
   }
 `)()
 const groups5 = () => ([
@@ -303,4 +304,80 @@ check('批量里带自定义分组：打 hidden 标记、不写 deletedGroups；
   assert.deepEqual(Object.keys(shown5(cfg)), ['体育-今天'])
 })
 
-console.log(`\n全部通过：${passed}/23 ✅`)
+// ---- 单个「隐藏分组」按钮：与批量同一套计划，另外先预判哪些频道会留下 ----
+// 以前按钮直接把显示名写进 deletedGroups：凑出来的分组提示「已隐藏」却原样还在，还留下一条会误伤同名源分组的记录
+const hideOne = (cfg, name) => {
+  const group = applyConfig(groups5(), cfg).find(g => g.name === name)
+  const leftovers = planFns.groupHideLeftoverChannels(group, cfg).map(c => c.name)
+  const [plan] = planFns.planFor(cfg, groups5(), [name])
+  if (!plan.skip && leftovers.length < group.channels.length) planFns.writeGroupHidePlan(cfg, [plan])
+  return { plan, leftovers }
+}
+
+check('单个隐藏：改过名、有移入频道的源分组只藏自己的频道，预判留下的正是服务端还显示的那些', () => {
+  const cfg = base5()
+  cfg.groupRenameMap = { 卫视: '地方台' }
+  cfg.channelGroupMap = { '央视::a1': '地方台' }
+  const { plan, leftovers } = hideOne(cfg, '地方台')
+  assert.deepEqual(plan, { name: '地方台', originals: ['卫视'] })
+  assert.deepEqual(leftovers, ['CCTV1'])
+  assert.deepEqual(shown5(cfg)['地方台'], leftovers)
+  // 不再把显示名「地方台」本身写进去（以后源里真出现「地方台」会被悄悄藏掉），改名也留着
+  assert.deepEqual(cfg.deletedGroups, ['卫视'])
+  assert.deepEqual(cfg.groupRenameMap, { 卫视: '地方台' })
+})
+
+check('单个隐藏：只由移入频道凑成的分组不写任何配置，频道全算留下', () => {
+  const cfg = base5()
+  cfg.channelGroupMap = { '电影::d1': '新组' }
+  const { plan, leftovers } = hideOne(cfg, '新组')
+  assert.equal(plan.skip, 'synthetic')
+  assert.deepEqual(leftovers, ['片'])
+  assert.deepEqual(cfg.deletedGroups, [])
+  assert.deepEqual(shown5(cfg)['新组'], ['片'])
+})
+
+// ---- 左栏多选「置顶 / 上移 / 下移 / 置底」勾选的分组（planGroupBatchMove）----
+// 以前多选时点中间栏的移动按钮，挪的是进多选前打开的那个分组，勾选的分组反而不动
+const { planGroupBatchMove } = new Function(`${extract('planGroupBatchMove')}\nreturn { planGroupBatchMove }`)()
+const order = names => names.split(' ').map(name => ({ name }))
+const moved = (names, picked, where, floor = 1) => {
+  const set = new Set(picked.split(' '))
+  const next = planGroupBatchMove(order(names), g => set.has(g.name), floor, where)
+  return next && next.map(g => g.name).join(' ')
+}
+
+check('多选置顶：勾选的整批排到公告后面，彼此先后不变', () => {
+  assert.equal(moved('公告 a b c d e', 'd b', 'top'), '公告 b d a c e')
+})
+
+check('多选置底：勾选的整批排到最后，彼此先后不变', () => {
+  assert.equal(moved('公告 a b c d e', 'd b', 'bottom'), '公告 a c e b d')
+})
+
+check('多选上移：每段连着的勾选整体前移一位，已顶到公告后的不动', () => {
+  assert.equal(moved('公告 a b c d e', 'b c e', 'up'), '公告 b c a e d')
+  assert.equal(moved('公告 a b c d', 'a c', 'up'), '公告 a c b d')
+})
+
+check('多选下移：每段连着的勾选整体后移一位，已在最后的不动', () => {
+  assert.equal(moved('公告 a b c d e', 'a b d', 'down'), '公告 c a b e d')
+  assert.equal(moved('公告 a b c d', 'b d', 'down'), '公告 a c b d')
+})
+
+check('多选移动：已经在边上 / 没勾选时返回 null（按钮置灰）', () => {
+  assert.equal(moved('公告 a b c', 'a b', 'top'), null)
+  assert.equal(moved('公告 a b c', 'a b', 'up'), null)
+  assert.equal(moved('公告 a b c', 'b c', 'bottom'), null)
+  assert.equal(moved('公告 a b c', 'b c', 'down'), null)
+  assert.equal(moved('公告 a b c', 'x', 'top'), null)
+})
+
+check('多选移动写出的 groupOrder 交给服务端 applyConfig，分组按新顺序出', () => {
+  const next = moved('A B C', 'C B', 'top', 0)
+  assert.equal(next, 'B C A')
+  const cfg = base(); cfg.groupOrder = next.split(' ')
+  assert.deepEqual(applyConfig(groups(), cfg).map(g => g.name), ['B', 'C', 'A'])
+})
+
+console.log(`\n全部通过：${passed}/31 ✅`)

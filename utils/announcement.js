@@ -83,11 +83,14 @@ export function protectAnnouncementConfig(input = {}) {
     ...input,
     hiddenChannels: asArray(input.hiddenChannels),
     hiddenRules: asArray(input.hiddenRules),
+    keepRules: asArray(input.keepRules),
+    keepRuleSources: asArray(input.keepRuleSources),
     deletedGroups: asArray(input.deletedGroups),
     groupOrder: asArray(input.groupOrder),
     channelGroupMap: { ...(input.channelGroupMap || {}) },
     channelRenameMap: { ...(input.channelRenameMap || {}) },
     channelOrder: { ...(input.channelOrder || {}) },
+    channelOrderNames: { ...(input.channelOrderNames || {}) },
     groupRenameMap: { ...(input.groupRenameMap || {}) },
     groupSortMode: { ...(input.groupSortMode || {}) },
   }
@@ -101,6 +104,7 @@ export function protectAnnouncementConfig(input = {}) {
   }
   // 组内顺序固定为 SYSTEM_CHANNELS 的声明顺序
   delete config.channelOrder[ANNOUNCEMENT.group]
+  delete config.channelOrderNames[ANNOUNCEMENT.group]
   delete config.groupRenameMap[ANNOUNCEMENT.group]
   delete config.groupSortMode[ANNOUNCEMENT.group]
   if (config.groupOrder.length) {
