@@ -4,8 +4,9 @@
 //            PushPlus / Server酱（可能需实名或额度有限）。
 // 环境变量（GitHub 仓库 Settings → Secrets and variables → Actions 里配置，配哪个发哪个）：
 //   WECOM_WEBHOOK    —— 企业微信群机器人 Webhook 完整 URL（免费，推荐）
-//   WXPUSHER_TOKEN   —— WxPusher 应用 appToken（wxpusher.zjiecode.com）
-//   WXPUSHER_UIDS    —— WxPusher 接收 UID，多个用英文逗号分隔
+//   WXPUSHER_SPT     —— WxPusher 极简推送 SPT（扫码即得，最简单，推荐）
+//   WXPUSHER_TOKEN   —— WxPusher 标准推送应用 appToken（wxpusher.zjiecode.com）
+//   WXPUSHER_UIDS    —— WxPusher 标准推送接收 UID，多个用英文逗号分隔
 //   PUSHPLUS_TOKEN   —— PushPlus token（www.pushplus.plus）
 //   SERVERCHAN_KEY   —— Server酱 SendKey（sct.ftqq.com，SCT 开头）
 //   WECHAT_TOPIC     ——（可选）PushPlus 群组 topic
@@ -13,14 +14,15 @@
 import { readFileSync, existsSync } from 'node:fs'
 
 const wecomWebhook = process.env.WECOM_WEBHOOK || ''
+const wxpusherSpt = process.env.WXPUSHER_SPT || ''
 const wxpusherToken = process.env.WXPUSHER_TOKEN || ''
 const wxpusherUids = process.env.WXPUSHER_UIDS || ''
 const pushplusToken = process.env.PUSHPLUS_TOKEN || ''
 const serverchanKey = process.env.SERVERCHAN_KEY || ''
 const topic = process.env.WECHAT_TOPIC || ''
 
-if (!wecomWebhook && !wxpusherToken && !pushplusToken && !serverchanKey) {
-  console.error('[notify] 未配置任何推送渠道（WECOM_WEBHOOK / WXPUSHER_TOKEN / PUSHPLUS_TOKEN / SERVERCHAN_KEY），跳过推送。')
+if (!wecomWebhook && !wxpusherSpt && !wxpusherToken && !pushplusToken && !serverchanKey) {
+  console.error('[notify] 未配置任何推送渠道（WXPUSHER_SPT / WECOM_WEBHOOK / WXPUSHER_TOKEN / PUSHPLUS_TOKEN / SERVERCHAN_KEY），跳过推送。')
   process.exit(0)
 }
 
@@ -106,7 +108,31 @@ if (wecomWebhook) {
   })) || sent
 }
 
-// WxPusher：免费推个人微信（关注「WxPusher」公众号后拿 UID）。contentType=3 为 Markdown。
+// WxPusher 极简推送：扫一次码拿 SPT，无需注册/建应用/UID，最简单。contentType=3 为 Markdown。
+if (wxpusherSpt) {
+  const spts = wxpusherSpt.split(',').map((s) => s.trim()).filter(Boolean)
+  const body = {
+    content: `### ${title}\n\n${content}`,
+    summary: title,
+    contentType: 3,
+  }
+  if (spts.length === 1) body.spt = spts[0]
+  else body.sptList = spts.slice(0, 10)
+  sent = (await post('https://wxpusher.zjiecode.com/api/send/message/simple-push', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }, (txt) => {
+    try {
+      const j = JSON.parse(txt)
+      if (j.code === 1000) return true
+      console.error(`[notify] WxPusher 极简推送失败 code=${j.code}：${j.msg || ''}`)
+    } catch { console.error('[notify] WxPusher 极简推送返回非 JSON') }
+    return false
+  })) || sent
+}
+
+// WxPusher 标准推送：关注应用后拿 UID（备选方案）。contentType=3 为 Markdown。
 if (wxpusherToken) {
   const uids = wxpusherUids.split(',').map((s) => s.trim()).filter(Boolean)
   const body = {
