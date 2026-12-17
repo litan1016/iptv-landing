@@ -17,15 +17,15 @@
 
 ## 订阅地址
 
-部署后，在播放器里订阅 fork 仓库的这个直链：
+在你的播放器（如 IPTV 盒子 / VLC / 播放器 App）里添加这个订阅直链即可：
 
 ```
-https://raw.githubusercontent.com/<你的用户名>/<仓库名>/main/IPTV-auto.m3u
+https://raw.githubusercontent.com/litan1016/iptv-landing/main/IPTV-auto.m3u
 ```
 
-本仓库实际地址：`https://raw.githubusercontent.com/litan1016/iptv-landing/main/IPTV-auto.m3u`
+> raw.githubusercontent.com 有约 5 分钟的 CDN 缓存；工作流更新后若没立刻看到变化，稍等几分钟即可。
 
-## 微信通知渠道（推荐企业微信群机器人，完全免费）
+## 微信通知渠道（已配置 WxPusher 极简推送，完全免费）
 
 仓库 → Settings → Secrets and variables → Actions → New repository secret。
 配哪个就发哪个渠道，可同时配多个：
