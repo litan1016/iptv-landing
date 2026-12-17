@@ -1,0 +1,52 @@
+name: IPTV 6小时探活剔除
+
+# 每 6 小时对自动维护清单 IPTV-auto.m3u 做深度探活，剔除失效频道，并微信通知。
+# 北京时间 08:00 / 14:00 / 20:00 / 02:00（UTC 00:00/06:00/12:00/18:00）。
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iptv-automation
+  cancel-in-progress: false
+
+jobs:
+  healthcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 深度探活并剔除失效频道
+        run: node automation/healthcheck.mjs
+
+      - name: 提交变更
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${GITHUB_REF_NAME}" || true
+          if ! git diff --quiet -- IPTV-auto.m3u; then
+            git add IPTV-auto.m3u
+            git commit -m "chore(iptv): 6h 探活剔除失效频道 [skip ci]"
+            git push
+          else
+            echo "清单无变更，跳过提交"
+          fi
+
+      - name: 微信通知（即使前序失败也尽量通知）
+        if: always()
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          WECHAT_TOPIC: ${{ secrets.WECHAT_TOPIC }}
+        run: node automation/notify.mjs healthcheck
