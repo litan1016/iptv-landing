@@ -20,19 +20,25 @@
 部署后，在播放器里订阅 fork 仓库的这个直链：
 
 ```
-https://raw.githubusercontent.com/<你的用户名>/iptv/main/IPTV-auto.m3u
+https://raw.githubusercontent.com/<你的用户名>/<仓库名>/main/IPTV-auto.m3u
 ```
 
-## 需要配置的 GitHub Secrets
+本仓库实际地址：`https://raw.githubusercontent.com/litan1016/iptv-landing/main/IPTV-auto.m3u`
 
-仓库 → Settings → Secrets and variables → Actions → New repository secret：
+## 微信通知渠道（推荐企业微信群机器人，完全免费）
+
+仓库 → Settings → Secrets and variables → Actions → New repository secret。
+配哪个就发哪个渠道，可同时配多个：
 
 | Secret | 说明 |
 |---|---|
-| `PUSHPLUS_TOKEN` | PushPlus token（www.pushplus.plus 微信扫码登录后在首页复制） |
-| `SERVERCHAN_KEY` | Server酱 SendKey（sct.ftqq.com，GitHub 登录后复制，SCT 开头） |
+| `WECOM_WEBHOOK` | **推荐**。企业微信群机器人 Webhook 完整 URL。手机/电脑企业微信 → 建一个只有自己的群 → 群设置 → 群机器人 → 添加 → 复制 Webhook 地址。免费无实名、无条数上限。 |
+| `WXPUSHER_TOKEN` | WxPusher 应用 appToken（wxpusher.zjiecode.com），免费推个人微信 |
+| `WXPUSHER_UIDS` | 配合 WxPusher，接收 UID（关注公众号后获得），多个用英文逗号分隔 |
+| `PUSHPLUS_TOKEN` | PushPlus token（www.pushplus.plus，实名需付费，不推荐） |
+| `SERVERCHAN_KEY` | Server酱 SendKey（免费版每天 5 条，偏少） |
 
-二选一即可，都填则都发。
+> 企业微信机器人消息发在「企业微信」App；若想发到普通微信，用 WxPusher（免费、无需实名）。
 
 ## 时间与机制
 
