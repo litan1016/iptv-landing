@@ -82,7 +82,6 @@ https://hls-hdapp.hdhhy.cn/ashh-tv/zhds.m3u8?sign=26c873e6e3d94ba02aa78c0fbf326d
 # 来源：洛阳广播电视台官网直播页 https://www.lytv.com.cn/channel/tv-live
 # === END 洛阳广电直连源 ===
 
-
 # === 自动追加 2026-12-17 03:20 UTC ===
 #EXTINF:-1 tvg-logo="https://epg.112114.xyz/logo/TVB%E6%96%B0%E9%97%BB.png" group-title="香港",TVB新闻
 https://cdn6.cc.cd/163189/wxxw
@@ -116,8 +115,6 @@ https://cdn.qd.je/163189/chu
 https://cdn6.cc.cd/163189/tvbxh
 #EXTINF:-1 tvg-logo="https://epg.112114.xyz/logo/TVB%E4%BA%9A%E6%B4%B2%E6%AD%A6%E4%BE%A0.png" group-title="影视",TVB亚洲武侠
 https://cdn6.cc.cd/163189/yzwx
-#EXTINF:-1 tvg-logo="https://epg.112114.xyz/logo/%E9%87%8D%E6%B8%A9%E7%BB%8F%E5%85%B8.png" group-title="影视",重温经典
-http://8.138.7.223/tv/cwjd.php
 #EXTINF:-1 tvg-logo="https://epg.112114.xyz/logo/%E9%BE%99%E5%8D%8E%E7%94%B5%E5%BD%B1.png" group-title="影视",龙华电影
 https://cdn.qd.je/163189/lhdy
 #EXTINF:-1 tvg-logo="https://epg.112114.xyz/logo/%E9%BE%99%E5%8D%8E%E7%BB%8F%E5%85%B8.png" group-title="影视",龙华经典
