@@ -1,0 +1,52 @@
+name: IPTV 12小时资源站更新
+
+# 每 12 小时爬取资源站来源清单，深度探活后把可用新频道写入 IPTV-auto.m3u，并微信通知。
+# 北京时间 08:30 / 20:30（UTC 00:30/12:30）。
+on:
+  schedule:
+    - cron: '30 */12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iptv-automation
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 爬取来源并写入可用频道
+        run: node automation/refresh.mjs
+
+      - name: 提交变更
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${GITHUB_REF_NAME}" || true
+          if ! git diff --quiet -- IPTV-auto.m3u; then
+            git add IPTV-auto.m3u
+            git commit -m "chore(iptv): 12h 爬取写入可用频道 [skip ci]"
+            git push
+          else
+            echo "清单无变更，跳过提交"
+          fi
+
+      - name: 微信通知（即使前序失败也尽量通知）
+        if: always()
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          WECHAT_TOPIC: ${{ secrets.WECHAT_TOPIC }}
+        run: node automation/notify.mjs refresh
