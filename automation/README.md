@@ -32,13 +32,14 @@ https://raw.githubusercontent.com/<你的用户名>/<仓库名>/main/IPTV-auto.m
 
 | Secret | 说明 |
 |---|---|
-| `WECOM_WEBHOOK` | **推荐**。企业微信群机器人 Webhook 完整 URL。手机/电脑企业微信 → 建一个只有自己的群 → 群设置 → 群机器人 → 添加 → 复制 Webhook 地址。免费无实名、无条数上限。 |
-| `WXPUSHER_TOKEN` | WxPusher 应用 appToken（wxpusher.zjiecode.com），免费推个人微信 |
-| `WXPUSHER_UIDS` | 配合 WxPusher，接收 UID（关注公众号后获得），多个用英文逗号分隔 |
+| `WXPUSHER_SPT` | **推荐**。WxPusher 极简推送 SPT：打开 https://wxpusher.zjiecode.com/docs/ 找到「极简推送 → 获取SPT」→ 微信扫码 → 复制 `SPT_` 开头的串。免费、无需实名、无需注册建应用，消息发到普通微信/手机 App。 |
+| `WECOM_WEBHOOK` | 企业微信群机器人 Webhook 完整 URL。企业微信 → 建一个只有自己的群 → 群设置 → 群机器人 → 添加 → 复制 Webhook 地址。免费无实名、无条数上限，消息发在「企业微信」App。 |
+| `WXPUSHER_TOKEN` | WxPusher 标准推送 appToken（备选，需注册建应用），配 `WXPUSHER_UIDS` 使用 |
+| `WXPUSHER_UIDS` | 配合 `WXPUSHER_TOKEN`，接收 UID（关注应用后获得），多个用英文逗号分隔 |
 | `PUSHPLUS_TOKEN` | PushPlus token（www.pushplus.plus，实名需付费，不推荐） |
 | `SERVERCHAN_KEY` | Server酱 SendKey（免费版每天 5 条，偏少） |
 
-> 企业微信机器人消息发在「企业微信」App；若想发到普通微信，用 WxPusher（免费、无需实名）。
+> 最省事的是 `WXPUSHER_SPT`：扫一次码即可，消息直接发到普通微信。
 
 ## 时间与机制
 
