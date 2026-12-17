@@ -1,19 +1,26 @@
 // IPTV 自动维护 · 微信通知
 // 读取 automation/result-health.json 或 result-refresh.json，生成 Markdown 摘要，
-// 通过 PushPlus 或 Server酱（ServerChan Turbo）推送到微信。二选一配置即可，都配则都发。
-// 环境变量（在 GitHub 仓库 Settings → Secrets and variables → Actions 里配置）：
+// 支持多渠道：企业微信群机器人（免费无限量，推荐）、WxPusher（免费推个人微信）、
+//            PushPlus / Server酱（可能需实名或额度有限）。
+// 环境变量（GitHub 仓库 Settings → Secrets and variables → Actions 里配置，配哪个发哪个）：
+//   WECOM_WEBHOOK    —— 企业微信群机器人 Webhook 完整 URL（免费，推荐）
+//   WXPUSHER_TOKEN   —— WxPusher 应用 appToken（wxpusher.zjiecode.com）
+//   WXPUSHER_UIDS    —— WxPusher 接收 UID，多个用英文逗号分隔
 //   PUSHPLUS_TOKEN   —— PushPlus token（www.pushplus.plus）
 //   SERVERCHAN_KEY   —— Server酱 SendKey（sct.ftqq.com，SCT 开头）
 //   WECHAT_TOPIC     ——（可选）PushPlus 群组 topic
 // 无 npm 依赖，仅用全局 fetch。
 import { readFileSync, existsSync } from 'node:fs'
 
+const wecomWebhook = process.env.WECOM_WEBHOOK || ''
+const wxpusherToken = process.env.WXPUSHER_TOKEN || ''
+const wxpusherUids = process.env.WXPUSHER_UIDS || ''
 const pushplusToken = process.env.PUSHPLUS_TOKEN || ''
 const serverchanKey = process.env.SERVERCHAN_KEY || ''
 const topic = process.env.WECHAT_TOPIC || ''
 
-if (!pushplusToken && !serverchanKey) {
-  console.error('[notify] 未配置 PUSHPLUS_TOKEN / SERVERCHAN_KEY，跳过推送。')
+if (!wecomWebhook && !wxpusherToken && !pushplusToken && !serverchanKey) {
+  console.error('[notify] 未配置任何推送渠道（WECOM_WEBHOOK / WXPUSHER_TOKEN / PUSHPLUS_TOKEN / SERVERCHAN_KEY），跳过推送。')
   process.exit(0)
 }
 
@@ -81,6 +88,48 @@ async function post(url, options, check) {
 }
 
 let sent = false
+
+// 企业微信群机器人：免费、无实名、无条数上限（20 条/分钟）。标题并入正文。
+if (wecomWebhook) {
+  const md = `### ${title}\n\n${content}`.slice(0, 4000) // 企业微信 markdown 单条上限 4096 字节
+  sent = (await post(wecomWebhook, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ msgtype: 'markdown', markdown: { content: md } }),
+  }, (txt) => {
+    try {
+      const j = JSON.parse(txt)
+      if (j.errcode === 0) return true
+      console.error(`[notify] 企业微信机器人失败 errcode=${j.errcode}：${j.errmsg || ''}`)
+    } catch { console.error('[notify] 企业微信返回非 JSON') }
+    return false
+  })) || sent
+}
+
+// WxPusher：免费推个人微信（关注「WxPusher」公众号后拿 UID）。contentType=3 为 Markdown。
+if (wxpusherToken) {
+  const uids = wxpusherUids.split(',').map((s) => s.trim()).filter(Boolean)
+  const body = {
+    appToken: wxpusherToken,
+    content: `### ${title}\n\n${content}`,
+    contentType: 3,
+    uids,
+    verifyPay: false,
+  }
+  sent = (await post('https://wxpusher.zjiecode.com/api/send/message', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }, (txt) => {
+    try {
+      const j = JSON.parse(txt)
+      if (j.code === 1000) return true
+      console.error(`[notify] WxPusher 失败 code=${j.code}：${j.msg || ''}`)
+    } catch { console.error('[notify] WxPusher 返回非 JSON') }
+    return false
+  })) || sent
+}
+
 if (pushplusToken) {
   const body = { token: pushplusToken, title, content, template: 'markdown' }
   if (topic) body.topic = topic
