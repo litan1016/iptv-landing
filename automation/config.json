@@ -1,0 +1,19 @@
+{
+  "_comment": "IPTV 自动维护配置。managedFile 是自动维护清单（与官方 IPTV.m3u 分开，互不干扰）；sources 是 12h 爬取的资源站来源；probe 是探活参数。",
+  "managedFile": "IPTV-auto.m3u",
+  "sources": [
+    "from-the-web/from-the-web.m3u",
+    "IPTV-overseas.m3u"
+  ],
+  "concurrency": 8,
+  "minKeepRatio": 0.5,
+  "probe": {
+    "timeoutMs": 12000,
+    "segTimeoutMs": 10000,
+    "retries": 3,
+    "retryDelayMs": 1500,
+    "hostConcurrency": 2,
+    "segMinBytes": 2000,
+    "deep": true
+  }
+}
