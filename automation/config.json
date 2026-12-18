@@ -1,12 +1,20 @@
 {
-  "_comment": "IPTV 自动维护配置。managedFile 是自动维护清单（与官方 IPTV.m3u 分开，互不干扰）；sources 是 12h 爬取的资源站来源；probe 是探活参数。",
+  "_comment": "IPTV 自动维护配置。managedFile 是自动维护清单（与官方 IPTV.m3u 分开）；remoteSources 是 12h 聚合拉取的公开 m3u 源；健康检查/探活采用宽容策略（海外节点对大陆源误判严重，只剔除明确失效）。",
   "managedFile": "IPTV-auto.m3u",
+  "remoteSources": [
+    "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
+    "https://raw.githubusercontent.com/wnhhh/iptv-list/main/iptv.m3u",
+    "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u"
+  ],
   "sources": [
     "from-the-web/from-the-web.m3u",
     "IPTV-overseas.m3u"
   ],
+  "fastConcurrency": 16,
+  "fastTimeoutMs": 9000,
+  "maxLinesPerChannel": 8,
   "concurrency": 8,
-  "minKeepRatio": 0.5,
+  "minKeepRatio": 0.3,
   "probe": {
     "timeoutMs": 12000,
     "segTimeoutMs": 10000,
