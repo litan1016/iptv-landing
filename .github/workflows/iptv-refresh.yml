@@ -27,8 +27,8 @@ jobs:
         with:
           node-version: '20'
 
-      - name: 爬取来源并写入可用频道
-        run: node automation/refresh.mjs
+      - name: 拉取多个公开源 + 探活 + 全量重建清单
+        run: node automation/aggregate.mjs refresh
 
       - name: 提交变更
         run: |
