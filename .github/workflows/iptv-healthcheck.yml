@@ -27,8 +27,8 @@ jobs:
         with:
           node-version: '20'
 
-      - name: 深度探活并剔除失效频道
-        run: node automation/healthcheck.mjs
+      - name: 宽容探活并剔除明确失效频道
+        run: node automation/aggregate.mjs health
 
       - name: 提交变更
         run: |
