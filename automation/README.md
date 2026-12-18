@@ -9,9 +9,10 @@
 | `IPTV-auto.m3u` | **自动维护清单**，你的播放器订阅这个文件。6h 探活剔除死链、12h 爬取写入新频道都改它。官方 `IPTV.m3u` 不动。 |
 | `automation/config.json` | 配置：清单路径、爬取来源、探活参数、安全阈值。 |
 | `automation/lib.mjs` | 公共库：M3U 解析、深度探活（HLS 下分片 / RTMP 握手）、去重指纹。 |
-| `automation/healthcheck.mjs` | 6 小时任务：探活 `IPTV-auto.m3u`，剔除失效频道。 |
-| `automation/refresh.mjs` | 12 小时任务：爬取来源清单，探活后把可用新频道合并进 `IPTV-auto.m3u`。 |
-| `automation/notify.mjs` | 把结果通过 PushPlus / Server酱 推到微信。 |
+| `automation/aggregate.mjs` | **在用**：单脚本双模式。`refresh`=12h 拉多个公开源+探活+全量重建清单；`health`=6h 探活剔除失效。 |
+| `automation/healthcheck.mjs` | 旧版 6h 深度探活（保留备用，当前 workflow 已改用 aggregate）。 |
+| `automation/refresh.mjs` | 旧版 12h 本地来源爬取（保留备用，当前 workflow 已改用 aggregate）。 |
+| `automation/notify.mjs` | 把结果通过 WxPusher / 企业微信 / PushPlus 等推到微信。 |
 | `.github/workflows/iptv-healthcheck.yml` | 6 小时定时任务。 |
 | `.github/workflows/iptv-refresh.yml` | 12 小时定时任务。 |
 
@@ -43,8 +44,8 @@ https://raw.githubusercontent.com/litan1016/iptv-landing/main/IPTV-auto.m3u
 
 ## 时间与机制
 
-- **6 小时探活**（`iptv-healthcheck.yml`）：cron `0 */6 * * *`，即北京时间 08:00 / 14:00 / 20:00 / 02:00。逐条深度探活（拉清单 + 下分片，RTMP 走握手），失效直接剔除并微信通知。带安全阀：存活率低于 `minKeepRatio`（默认 50%）时判定为 runner 网络异常，跳过写回，避免误删。
-- **12 小时爬取**（`iptv-refresh.yml`）：cron `30 */12 * * *`，即北京时间 08:30 / 20:30。读取 `sources` 里的清单（默认 `from-the-web/from-the-web.m3u` + `IPTV-overseas.m3u`），逐条探活，把可用且未在清单中的频道按 URL/名称去重后追加。
+- **6 小时探活**（`iptv-healthcheck.yml`）：cron `0 */6 * * *`，即北京时间 08:00 / 14:00 / 20:00 / 02:00。运行 `aggregate.mjs health`，**宽容探活**：只剔除 HTTP 4xx/5xx 和 HTML 错误页，超时/网络抖动一律保留（GH 海外节点对大陆源误判严重）。带安全阀：存活率低于 `minKeepRatio`（默认 30%）时判定为 runner 网络异常，跳过写回。
+- **12 小时聚合**（`iptv-refresh.yml`）：cron `30 */12 * * *`，即北京时间 08:30 / 20:30。运行 `aggregate.mjs refresh`，从 `config.json` 的 `remoteSources`（多个公开源仓库，合计 3000+ 条）拉取，与现有清单取并集，宽容探活后**全量重建**清单（按分组排序、去重）。
 - 两个任务各带 `workflow_dispatch`，可在 Actions 页面手动触发测试。
 - 任务提交使用内置 `GITHUB_TOKEN`（workflow 已声明 `contents: write`），无需额外 PAT。
 
@@ -52,9 +53,11 @@ https://raw.githubusercontent.com/litan1016/iptv-landing/main/IPTV-auto.m3u
 
 ```bash
 cd iptv
-DRY_RUN=1 node automation/healthcheck.mjs   # 只报告不写回
-DRY_RUN=1 node automation/refresh.mjs       # 只报告不写入
+DRY_RUN=1 node automation/aggregate.mjs health   # 6h 探活，只报告不写回
+DRY_RUN=1 node automation/aggregate.mjs refresh  # 12h 聚合，只报告不写入
 ```
+
+本地想快速验证可缩小超时/加大并发：`PROBE_TIMEOUT=2500 CONCURRENCY=32 DRY_RUN=1 node automation/aggregate.mjs refresh`。
 
 ## 注意事项
 
