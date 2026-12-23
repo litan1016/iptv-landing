@@ -13,7 +13,7 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { urlKey, runPool, writeText, writeJson, readConfig, UA } from './lib.mjs'
 import { normalizeChannelName, displayName } from './categories.mjs'
-import { toNativeGroup, sortNativeGroups, shouldDrop } from './nativeCategories.mjs'
+import { toNativeGroup, finalCategory, sortNativeGroups, sortChannelsInCategory, shouldDrop } from './nativeCategories.mjs'
 
 const cfg = readConfig(new URL('./config.json', import.meta.url))
 const MODE = process.argv[2] || 'refresh'
@@ -216,18 +216,18 @@ function renderPlaylist(channels) {
   for (const c of channels) {
     // 删公告/教程等无意义项
     if (shouldDrop(c.group, c.name)) continue
-    const cat = toNativeGroup(c.group, c.name)
+    const cat = finalCategory(c.group, c.name)
     if (!byCat.has(cat)) byCat.set(cat, [])
     byCat.get(cat).push(c)
   }
-  // 按项目默认顺序排列：内容类固定顺序 → 其他 → 景观 → 地方台置底
+  // 按项目默认顺序排列：内容类固定顺序 → 其他 → 地方台 → 景观置底
   const cats = sortNativeGroups([...byCat.keys()])
   const out = [
     '#EXTM3U',
     `# === 自动生成 ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · ${sourcesUsed.length} 源 · ${channels.length} 频道 · 多线路可切换 · 项目原生分类 ===`,
   ]
   for (const cat of cats) {
-    const list = byCat.get(cat).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    const list = sortChannelsInCategory(cat, byCat.get(cat))
     out.push('', `# === 分组：${cat} (${list.length}) ===`)
     for (const c of list) {
       // 重写 group-title 为项目原生分类名（播放器按这个显示分类）
