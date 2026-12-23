@@ -30,7 +30,7 @@ export const LOCAL_GROUP_NAMES = new Set([
 ])
 
 // 地方台置顶顺序（用户要求）：命中这几个的排地方台最前，其余按中文排序
-export const LOCAL_TOP_ORDER = ['安徽', '浙江', '东方', '江苏', '辽宁']
+export const LOCAL_TOP_ORDER = ['安徽', '浙江', '上海', '江苏', '辽宁']
 
 // 城市台 → 所属省（项目规范：城市并入省，仅历史遗留识别用，归组时统一到省名）
 const CITY_TO_PROVINCE = {
