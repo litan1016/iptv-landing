@@ -7,12 +7,13 @@
 // 1. 远程源用 fetch 拉取（原 refresh.mjs 只读本地文件，所以只有 116 条）。
 // 2. 多线路聚合：同一频道（归一化名相同）的多个可用 URL 合并到一个 #EXTINF 之下，
 //    主流播放器（Tivimate / Perfect Player / IPTV Editor 等）会识别为可切换线路，第一条失败自动切下一条。
-// 3. 主流分类：143 个碎分组归并为 ~14 个主流分类（见 categories.mjs）。
+// 3. 项目原生分类：分组映射到 akiralereal/iptv 原生词表并按默认顺序排列（见 nativeCategories.mjs）。
 // 4. 宽容探活：只剔除明确失效（HTTP 4xx/5xx、HTML 错误页）；超时/连接重置一律保留。
 // 5. 结果写入 result-health.json / result-refresh.json，notify.mjs 直接复用。
 import { readFileSync, existsSync } from 'node:fs'
 import { urlKey, runPool, writeText, writeJson, readConfig, UA } from './lib.mjs'
-import { CATEGORIES, classify, normalizeChannelName, displayName } from './categories.mjs'
+import { normalizeChannelName, displayName } from './categories.mjs'
+import { toNativeGroup, sortNativeGroups, shouldDrop } from './nativeCategories.mjs'
 
 const cfg = readConfig(new URL('./config.json', import.meta.url))
 const MODE = process.argv[2] || 'refresh'
@@ -196,7 +197,7 @@ const report = isRefresh ? {
   total: tasks.length, usable: tasks.length - deadLines.length, added: channelsWithLines.length,
   skippedDedup: 0, dryRun: DRY_RUN, dead: deadLines.length,
   channels: channelsWithLines.length, lines: channelChannels(channelsWithLines),
-  addedList: channelsWithLines.slice(0, 60).map((c) => ({ name: c.name, group: classify(c.group, c.name), url: c.keptUrls[0], source: 'public' })),
+  addedList: channelsWithLines.slice(0, 60).map((c) => ({ name: c.name, group: toNativeGroup(c.group, c.name), url: c.keptUrls[0], source: 'public' })),
 } : {
   type: 'healthcheck', time: new Date().toISOString(), file: MANAGED,
   total: tasks.length, alive: tasks.length - deadLines.length, dead: deadLines.length,
@@ -209,34 +210,34 @@ const keepRatio = report.keepRatio ?? (tasks.length ? (tasks.length - deadLines.
 
 writeJson(new URL(isRefresh ? './result-refresh.json' : './result-health.json', import.meta.url), report)
 
-// ---------- 写回（多线路 + 主流分类） ----------
+// ---------- 写回（多线路 + 项目原生分类） ----------
 function renderPlaylist(channels) {
   const byCat = new Map()
   for (const c of channels) {
-    const cat = classify(c.group, c.name)
+    // 删公告/教程等无意义项
+    if (shouldDrop(c.group, c.name)) continue
+    const cat = toNativeGroup(c.group, c.name)
     if (!byCat.has(cat)) byCat.set(cat, [])
     byCat.get(cat).push(c)
   }
-  const cats = CATEGORIES.filter((c) => byCat.has(c))
-  const extra = [...byCat.keys()].filter((c) => !CATEGORIES.includes(c))
+  // 按项目默认顺序排列：内容类固定顺序 → 其他 → 景观 → 地方台置底
+  const cats = sortNativeGroups([...byCat.keys()])
   const out = [
     '#EXTM3U',
-    `# === 自动生成 ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · ${sourcesUsed.length} 源 · ${channels.length} 频道 · 多线路可切换 ===`,
+    `# === 自动生成 ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC · ${sourcesUsed.length} 源 · ${channels.length} 频道 · 多线路可切换 · 项目原生分类 ===`,
   ]
-  for (const cat of [...cats, ...extra]) {
+  for (const cat of cats) {
     const list = byCat.get(cat).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
-    // 分类名去掉 emoji 前缀，写进 EXTINF 的 group-title（播放器按这个显示分类）
-    const catPlain = cat.replace(/^[^\w\u4e00-\u9fa5]+/, '')
     out.push('', `# === 分组：${cat} (${list.length}) ===`)
     for (const c of list) {
-      // 重写 group-title 为主流分类（纯文字，兼容所有播放器），播放器里分类统一、不杂乱
+      // 重写 group-title 为项目原生分类名（播放器按这个显示分类）
       const extinf = /group-title="[^"]*"/.test(c.rawExtinf)
-        ? c.rawExtinf.replace(/group-title="[^"]*"/, `group-title="${catPlain}"`)
-        : c.rawExtinf.replace(/^(#EXTINF:[^,]*)?,/, `$1 tvg-name="${c.name}" group-title="${catPlain}",`)
+        ? c.rawExtinf.replace(/group-title="[^"]*"/, `group-title="${cat}"`)
+        : c.rawExtinf.replace(/^(#EXTINF:[^,]*)?,/, `$1 tvg-name="${c.name}" group-title="${cat}",`)
       out.push(extinf, ...c.keptUrls)
     }
   }
-  return { text: out.join('\n'), catCount: cats.length + extra.length }
+  return { text: out.join('\n'), catCount: cats.length }
 }
 
 if (DRY_RUN) {
@@ -244,7 +245,7 @@ if (DRY_RUN) {
 } else if (isRefresh) {
   const { text, catCount } = renderPlaylist(channelsWithLines)
   writeText(MANAGED, text)
-  log(`已重建 ${MANAGED}：${channelsWithLines.length} 频道 / ${catCount} 主流分类 / ${channelChannels(channelsWithLines)} 条线路。`)
+  log(`已重建 ${MANAGED}：${channelsWithLines.length} 频道 / ${catCount} 项目原生分类 / ${channelChannels(channelsWithLines)} 条线路。`)
 } else {
   if (tasks.length && keepRatio < MIN_KEEP) {
     report.skippedWriteBack = true
