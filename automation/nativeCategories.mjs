@@ -13,8 +13,22 @@ export const DEFAULT_GROUP_ORDER = [
   ...SPORTS_GROUPS,
   '赛事直播',
   '央视', '卫视', '央视频', '亚太', '国际', '影视', '少儿', '教育', '娱乐时尚', '文旅', 'iPanda',
-  'B站', '抖音', '虎牙', '斗鱼', 'YY直播',
+  '虎牙', 'YY', '斗鱼', 'B站', '抖音',
 ]
+
+// 直播平台分类顺序（用户指定）：按新增订阅方式填充虎牙/YY/斗鱼/B站，抖音沿用项目原生
+export const PLATFORM_ORDER = ['虎牙', 'YY', '斗鱼', 'B站', '抖音']
+export const PLATFORM_SUBSCRIPTIONS = [
+  { cat: '虎牙', url: 'https://sub.ottiptv.cc/huyayqk.m3u' },
+  { cat: 'YY', url: 'https://sub.ottiptv.cc/yylunbo.m3u' },
+  { cat: '斗鱼', url: 'https://sub.ottiptv.cc/douyuyqk.m3u' },
+  { cat: 'B站', url: 'https://sub.ottiptv.cc/bililive.m3u' },
+]
+export const PLATFORM_REPLACE_CATS = new Set(PLATFORM_SUBSCRIPTIONS.map((x) => x.cat))
+export const PLATFORM_URL_MAP = new Map(PLATFORM_SUBSCRIPTIONS.map((x) => [x.url, x.cat]))
+
+// 央视分类内置底频道（用户要求放到最后）
+export const CCTV_TAIL_ORDER = ['发现之旅', '国学频道', '老故事']
 
 // 地方台行政区全称（照搬 playlistConfig.js:52-63）
 export const LOCAL_GROUP_NAMES = new Set([
@@ -87,7 +101,7 @@ const THIRD_PARTY_MAP = {
   '港澳台': '香港', '国际': '国际', '境外': '国际',
   '央视': '央视', 'CCTV': '央视', '卫视': '卫视', '体育': '体育', '少儿': '少儿',
   '央视频': '央视频', '影视': '影视', '文旅': '文旅', 'iPanda': 'iPanda',
-  'B站': 'B站', '抖音': '抖音', '虎牙': '虎牙', '斗鱼': '斗鱼', 'YY直播': 'YY直播',
+  'B站': 'B站', '抖音': '抖音', '虎牙': '虎牙', '斗鱼': '斗鱼', 'YY': 'YY', 'YY直播': 'YY',
   '赛事直播': '赛事直播', '亚太': '亚太', '娱乐时尚': '娱乐时尚', '教育': '教育',
 }
 
@@ -206,12 +220,27 @@ function naturalCompare(a, b) {
 
 /**
  * 分类内频道排序：
- *  - 央视：名称和数字综合排序（自然排序）
+ *  - 央视：名称和数字综合排序（自然排序），发现之旅/国学频道/老故事置底
  *  - 卫视：TOP_SATELLITE_ORDER 前 5 优先，其余按名称排序
+ *  - 直播平台（虎牙/YY/斗鱼/B站/抖音）：按新增订阅源里的原始顺序（order 字段）
  *  - 其他（含地方台）：按名称排序
  * 入参为含 name 字段的对象数组，就地排序并返回。
  */
 export function sortChannelsInCategory(cat, list) {
+  if (cat === '央视') {
+    const tailIndex = (name) => {
+      const s = String(name || '')
+      return CCTV_TAIL_ORDER.findIndex((t) => s.includes(t))
+    }
+    return list.sort((a, b) => {
+      const ia = tailIndex(a.name), ib = tailIndex(b.name)
+      // 不在置底名单的排前面；在名单内的按 CCTV_TAIL_ORDER 顺序排最后
+      if (ia < 0 && ib >= 0) return -1
+      if (ia >= 0 && ib < 0) return 1
+      if (ia >= 0 && ib >= 0 && ia !== ib) return ia - ib
+      return naturalCompare(a.name, b.name)
+    })
+  }
   if (cat === '卫视') {
     const topIndex = (name) => {
       const i = TOP_SATELLITE_ORDER.findIndex((t) => String(name || '').startsWith(t))
@@ -220,6 +249,13 @@ export function sortChannelsInCategory(cat, list) {
     return list.sort((a, b) => {
       const ia = topIndex(a.name), ib = topIndex(b.name)
       if (ia !== ib) return ia - ib
+      return naturalCompare(a.name, b.name)
+    })
+  }
+  if (PLATFORM_ORDER.includes(cat)) {
+    return list.sort((a, b) => {
+      const oa = a.order ?? Infinity, ob = b.order ?? Infinity
+      if (oa !== ob) return oa - ob
       return naturalCompare(a.name, b.name)
     })
   }
