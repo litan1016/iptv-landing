@@ -80,14 +80,17 @@ export function normalizeChannelName(name) {
   // 去掉线路/清晰度/版本标记
   s = s.replace(/[（(【\[「『]?\s*(线路\d+|高清|超清|标清|蓝光|SD|HD|FHD|UHD|4K|8K|IPV4|IPV6|完整版|official)\s*[)）】\]」』]?/gi, '')
   s = s.replace(/[Ⓨ⭐★✪•·『』\[\]【】]/g, '')
+  // CCTV5+ / CCTV5+体育赛事 是独立频道，先打上 plus 标记，避免与 CCTV5 合并成同一频道的多线路
+  s = s.replace(/\bcctv[\s\-—_.]*(\d+)\s*\+/gi, 'cctv$1plus')
+  s = s.replace(/\b(中央|央视)[\s]*(\d+)\s*\+/g, 'cctv$2plus')
   // CCTV 归一化：CCTV-1 / CCTV1 / CCTV 1 / 央视一套 / CCTV-1 综合 -> cctv1
   s = s.replace(/\bcctv[\s\-—_.]*(\d+)/gi, 'cctv$1')
   s = s.replace(/\b(中央|央视)[\s]*(\d+)/g, 'cctv$2')
   // 央视中文套数
   const cnNum = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
   s = s.replace(/(中央|央视)([一二三四五六七八九十])(套|频道)?/g, (_, _p, d) => `cctv${cnNum[d] || d}`)
-  // CCTV1 后面的中文描述词(综合/财经/科教...)全去掉，只留编号
-  s = s.replace(/(cctv\d+).*$/i, '$1')
+  // CCTV1 后面的中文描述词(综合/财经/科教...)全去掉，只留编号；保留 CCTV5+ 的 plus 标记
+  s = s.replace(/(cctv\d+plus|cctv\d+).*$/i, '$1')
   // 其他频道：去掉常见后缀词和尾部描述
   s = s.replace(/(卫星频道|高清频道|卫视频道|频道|直播|官方|电视台)$/gi, '')
   // 全角空格/标点统一，去所有空白和常见分隔
