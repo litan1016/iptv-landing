@@ -3,6 +3,7 @@
 
 
 
+
 # === 分组：体育 (19) ===
 #EXTINF:-1 tvg-name="广东体育台" group-title="体育",广东体育台
 http://tv.8610000.cn:555/gdtv/gdtv.php?id=47
@@ -5998,6 +5999,15 @@ https://l.cztvcloud.com/channels/lantian/SXzhuji3/720p.m3u8
 #EXTINF:-1 tvg-name="Zhejiang TV International" group-title="浙江",Zhejiang TV International
 http://ali-m-l.cztv.com/channels/lantian/channel10/1080p.m3u8
 
+# === 分组：上海 (3) ===
+#EXTINF:-1 tvg-name="都市剧场" group-title="上海",都市剧场
+http://117.8.140.103:8834/rtp/225.1.1.146:5002
+http://shangkeyou.9966.org:4001/rtp/239.253.254.98:8000
+#EXTINF:-1 tvg-name="上海第一财经" group-title="上海",上海第一财经
+http://hlsztemgsplive.miguvideo.com:8080/wd_r1/2018/bestv/dycj/1000/index.m3u8?msisdn=202612210802456bce378f78e14feb891693b36bad5955&mdspid=&spid=699212&netType=0&sid=2201008312&pid=2028597139&timestamp=20261221080245&Channel_ID=0116_2600000900-99000-201600010010027&ProgramID=608780988&ParentNodeID=-99&assertID=2201008312&client_ip=218.28.233.106&SecurityKey=20261221080245&promotionId=&mvid=2201008312&mcid=500020&playurlVersion=ZQ-A1-9.12.1-RELEASE&userid=&jmhm=&videocodec=h264&appCode=miguvideo_android&bean=mgspad&tid=android&conFee=0&encrypt=8d1b1d4318c4d96088c283354c063aaf
+#EXTINF:-1 tvg-name="上海新闻综合" group-title="上海",上海新闻综合
+http://hlsztemgsplive.miguvideo.com:8080/wd_r4/dfl/xinwenzonghehd/600/index.m3u8?msisdn=20261221080245be1c7652fa1e43d39fe7bb58b4f020bf&mdspid=&spid=600697&netType=0&sid=5910022325&pid=2028597139&timestamp=20261221080245&Channel_ID=0116_2600000900-99000-201600010010027&ProgramID=651632657&ParentNodeID=-99&assertID=5910022325&client_ip=218.28.233.106&SecurityKey=20261221080245&promotionId=&mvid=5100001716&mcid=500020&playurlVersion=ZQ-A1-9.12.1-RELEASE&userid=&jmhm=&videocodec=h264&appCode=miguvideo_android&bean=mgspad&tid=android&conFee=0&encrypt=7242aa19c0bf10a211f2d23aca028adf
+
 # === 分组：江苏 (32) ===
 #EXTINF:-1 tvg-name="常熟民生" group-title="江苏",常熟民生
 http://3gvod.zjgonline.com.cn:1935/live/_definst_/shehuishenghuo_app/chunklist.m3u8
@@ -6574,15 +6584,6 @@ http://hlsztemgsplive.miguvideo.com:8080/migu/kailu/sxqqpd/50/20250804/index.m3u
 http://hlsztemgsplive.miguvideo.com:8080/migu/kailu/sxxwzx/50/20250804/index.m3u8?msisdn=2026122108024937c65f87aaff41118cc023f43bd8f16d&mdspid=&spid=600572&netType=0&sid=5910022187&pid=2028597139&timestamp=20261221080249&Channel_ID=0116_2600000900-99000-201600010010027&ProgramID=956909289&ParentNodeID=-99&assertID=5910022187&client_ip=218.28.233.106&SecurityKey=20261221080249&promotionId=&mvid=5900006710&mcid=500020&playurlVersion=ZQ-A1-9.12.1-RELEASE&userid=&jmhm=&videocodec=h264&appCode=miguvideo_android&bean=mgspad&tid=android&conFee=0&encrypt=cea54dd5401b64bcf947ba972ce72f37
 #EXTINF:-1 tvg-name="陕西银龄" group-title="陕西",陕西银龄
 http://hlsztemgsplive.miguvideo.com:8080/migu/kailu/sxylpd/50/20250804/index.m3u8?msisdn=20261221080248b779a0ce89c848198cf89e44b39d0418&mdspid=&spid=600572&netType=0&sid=5910022191&pid=2028597139&timestamp=20261221080248&Channel_ID=0116_2600000900-99000-201600010010027&ProgramID=956909362&ParentNodeID=-99&assertID=5910022191&client_ip=218.28.233.106&SecurityKey=20261221080248&promotionId=&mvid=5900006714&mcid=500020&playurlVersion=ZQ-A1-9.12.1-RELEASE&userid=&jmhm=&videocodec=h264&appCode=miguvideo_android&bean=mgspad&tid=android&conFee=0&encrypt=da2f51bc7eccdc317adeed9b441b173c
-
-# === 分组：上海 (3) ===
-#EXTINF:-1 tvg-name="都市剧场" group-title="上海",都市剧场
-http://117.8.140.103:8834/rtp/225.1.1.146:5002
-http://shangkeyou.9966.org:4001/rtp/239.253.254.98:8000
-#EXTINF:-1 tvg-name="上海第一财经" group-title="上海",上海第一财经
-http://hlsztemgsplive.miguvideo.com:8080/wd_r1/2018/bestv/dycj/1000/index.m3u8?msisdn=202612210802456bce378f78e14feb891693b36bad5955&mdspid=&spid=699212&netType=0&sid=2201008312&pid=2028597139&timestamp=20261221080245&Channel_ID=0116_2600000900-99000-201600010010027&ProgramID=608780988&ParentNodeID=-99&assertID=2201008312&client_ip=218.28.233.106&SecurityKey=20261221080245&promotionId=&mvid=2201008312&mcid=500020&playurlVersion=ZQ-A1-9.12.1-RELEASE&userid=&jmhm=&videocodec=h264&appCode=miguvideo_android&bean=mgspad&tid=android&conFee=0&encrypt=8d1b1d4318c4d96088c283354c063aaf
-#EXTINF:-1 tvg-name="上海新闻综合" group-title="上海",上海新闻综合
-http://hlsztemgsplive.miguvideo.com:8080/wd_r4/dfl/xinwenzonghehd/600/index.m3u8?msisdn=20261221080245be1c7652fa1e43d39fe7bb58b4f020bf&mdspid=&spid=600697&netType=0&sid=5910022325&pid=2028597139&timestamp=20261221080245&Channel_ID=0116_2600000900-99000-201600010010027&ProgramID=651632657&ParentNodeID=-99&assertID=5910022325&client_ip=218.28.233.106&SecurityKey=20261221080245&promotionId=&mvid=5100001716&mcid=500020&playurlVersion=ZQ-A1-9.12.1-RELEASE&userid=&jmhm=&videocodec=h264&appCode=miguvideo_android&bean=mgspad&tid=android&conFee=0&encrypt=7242aa19c0bf10a211f2d23aca028adf
 
 # === 分组：四川 (16) ===
 #EXTINF:-1 tvg-name="甘孜综合" group-title="四川",甘孜综合
