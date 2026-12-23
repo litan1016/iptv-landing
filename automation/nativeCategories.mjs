@@ -29,8 +29,8 @@ export const LOCAL_GROUP_NAMES = new Set([
   '沈阳', '南京', '青岛', '广州', '深圳', '福州', '厦门',
 ])
 
-// 地方台置顶顺序（用户要求）：命中这几个的排地方台最前，其余按中文排序
-export const LOCAL_TOP_ORDER = ['安徽', '浙江', '上海', '江苏', '辽宁']
+// 卫视置顶顺序（用户要求）：整合后这几个排「卫视」分类前 5，其余按名称排序
+export const TOP_SATELLITE_ORDER = ['安徽卫视', '浙江卫视', '东方卫视', '江苏卫视', '辽宁卫视']
 
 // 城市台 → 所属省（项目规范：城市并入省，仅历史遗留识别用，归组时统一到省名）
 const CITY_TO_PROVINCE = {
@@ -56,7 +56,7 @@ export function isLocalGroup(name) {
   if (/(?:电视台|地市台)$/.test(text)) return true
   if (provinceOfSubgroup(text)) return true
   const bare = text.replace(/(?:电视台|地市台|频道)$/, '')
-  return LOCAL_GROUP_NAMES.has(bare) || LOCAL_TOP_ORDER.includes(bare)
+  return LOCAL_GROUP_NAMES.has(bare)
 }
 
 // 是否丢弃该频道（公告/教程等无意义项）
@@ -69,7 +69,6 @@ export function isNativeGroup(group) {
   const g = String(group || '').trim()
   if (DEFAULT_GROUP_ORDER.includes(g)) return true
   if (LOCAL_GROUP_NAMES.has(g)) return true
-  if (LOCAL_TOP_ORDER.includes(g)) return true
   if (isScenicGroup(g)) return true
   if (/^体育-(昨天|今天|明天)$/.test(g)) return true
   if (provinceOfSubgroup(g)) return true
@@ -160,12 +159,11 @@ export function toNativeGroup(group, name = '') {
 
 /**
  * 按项目默认顺序排列分组名（四桶：内容类固定顺序 → 其他 → 地方台 → 景观慢直播置底）。
- * 景观慢直播放在地方台之后；地方台内部按 LOCAL_TOP_ORDER 固定前几，其余中文排序。
+ * 景观慢直播放在地方台之后；同桶内（含地方台）统一按名称中文排序。
  * 返回排序后的分组名数组。
  */
 export function sortNativeGroups(groupNames) {
   const priority = new Map(DEFAULT_GROUP_ORDER.map((name, i) => [name, i]))
-  const localTop = new Map(LOCAL_TOP_ORDER.map((name, i) => [name, i]))
   const bucket = (name) => {
     const exact = priority.get(name)
     if (exact !== undefined) return 0
@@ -180,15 +178,50 @@ export function sortNativeGroups(groupNames) {
       const pa = priority.get(a), pb = priority.get(b)
       return pa - pb
     }
-    // 地方台桶：LOCAL_TOP_ORDER 命中者按指定顺序排最前，其余按中文排序
-    if (ba === 2) {
-      const pa = localTop.has(a) ? localTop.get(a) : Infinity
-      const pb = localTop.has(b) ? localTop.get(b) : Infinity
-      if (pa !== pb) return pa - pb
-      return a.localeCompare(b, 'zh-CN')
-    }
-    // 景观桶：按名称中文排序
-    if (ba === 3) return a.localeCompare(b, 'zh-CN')
+    // 同桶内（含地方台、景观）统一按名称中文排序
+    if (ba === 2 || ba === 3) return a.localeCompare(b, 'zh-CN')
     return 0
   })
+}
+
+/**
+ * 频道级最终分类：在 toNativeGroup 基础上，按用户要求拆分「央视频 / 央视 / 卫视」：
+ *  - 名称含「卫视」字样 → 卫视（不管原来归在哪个组）
+ *  - 其余央视频道（含 CCTV / CETV / CGTN 字样，或「央视频」组里不带「卫视」字样的频道）→ 央视
+ *  - 其余保持 toNativeGroup 的结果
+ */
+export function finalCategory(group, name = '') {
+  const n = String(name || '').trim()
+  const base = toNativeGroup(group, name)
+  if (/卫视/.test(n)) return '卫视'
+  if (/CCTV|CETV|CGTN/i.test(n)) return '央视'
+  if (base === '央视频') return '央视'
+  return base
+}
+
+// 名称+数字自然排序（CCTV1 < CCTV2 < ... < CCTV10，避免字符串序把 CCTV10 排在 CCTV2 前）
+function naturalCompare(a, b) {
+  return String(a || '').localeCompare(String(b || ''), 'zh-CN', { numeric: true })
+}
+
+/**
+ * 分类内频道排序：
+ *  - 央视：名称和数字综合排序（自然排序）
+ *  - 卫视：TOP_SATELLITE_ORDER 前 5 优先，其余按名称排序
+ *  - 其他（含地方台）：按名称排序
+ * 入参为含 name 字段的对象数组，就地排序并返回。
+ */
+export function sortChannelsInCategory(cat, list) {
+  if (cat === '卫视') {
+    const topIndex = (name) => {
+      const i = TOP_SATELLITE_ORDER.findIndex((t) => String(name || '').startsWith(t))
+      return i < 0 ? Infinity : i
+    }
+    return list.sort((a, b) => {
+      const ia = topIndex(a.name), ib = topIndex(b.name)
+      if (ia !== ib) return ia - ib
+      return naturalCompare(a.name, b.name)
+    })
+  }
+  return list.sort((a, b) => naturalCompare(a.name, b.name))
 }
