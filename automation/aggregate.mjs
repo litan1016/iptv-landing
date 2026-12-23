@@ -13,7 +13,8 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { urlKey, runPool, writeText, writeJson, readConfig, UA } from './lib.mjs'
 import { normalizeChannelName, displayName } from './categories.mjs'
-import { toNativeGroup, finalCategory, sortNativeGroups, sortChannelsInCategory, shouldDrop } from './nativeCategories.mjs'
+import { toNativeGroup, finalCategory, sortNativeGroups, sortChannelsInCategory, shouldDrop, PLATFORM_URL_MAP, PLATFORM_REPLACE_CATS } from './nativeCategories.mjs'
+import { parsePlatformM3u } from './platformSources.mjs'
 
 const cfg = readConfig(new URL('./config.json', import.meta.url))
 const MODE = process.argv[2] || 'refresh'
@@ -62,9 +63,12 @@ async function fetchSource(url) {
     const res = await fetch(url, { signal: ctrl.signal, redirect: 'follow', headers: { 'User-Agent': UA } })
     if (!res.ok) throw new Error('HTTP ' + res.status)
     const text = await res.text()
-    const ch = parseMulti(text)
+    const platformCat = PLATFORM_URL_MAP.get(url)
+    const ch = platformCat
+      ? parsePlatformM3u(text, platformCat).map((c) => ({ ...c, platform: platformCat }))
+      : parseMulti(text)
     const urlCount = ch.reduce((s, c) => s + c.urls.length, 0)
-    log(`  源 ${url} -> ${ch.length} 频道 / ${urlCount} 线路`)
+    log(`  源 ${url} -> ${ch.length} 频道 / ${urlCount} 线路${platformCat ? ` [平台:${platformCat}]` : ''}`)
     return { url, channels: ch }
   } catch (e) {
     log(`  源 ${url} 失败：${e?.name === 'AbortError' ? 'timeout' : e.message}`)
@@ -118,14 +122,28 @@ if (MODE === 'refresh') {
   sourcesUsed = fetched.filter((f) => !f.error).map((f) => f.url)
   // 合并所有频道（同名先不合并，探活后再按名聚合线路）
   const all = []
-  for (const f of fetched) for (const c of f.channels) all.push({ ...c, source: f.url })
-  for (const c of managedChannels) all.push({ ...c, source: 'managed' })
+  for (const f of fetched) {
+    for (const c of f.channels) all.push({ ...c, source: f.url, platform: c.platform || PLATFORM_URL_MAP.get(f.url) || '' })
+  }
+  for (const c of managedChannels) all.push({ ...c, source: 'managed', platform: '' })
 
   // 按归一化频道名聚合：把同名频道的所有 URL 收拢到一个频道的多线路里
+  // 例外：直播平台新增订阅（虎牙/YY/斗鱼/B站）每个直播间独立成条、保持订阅源顺序，不参与按名合并与探活
   const grouped = new Map()
   for (const c of all) {
     const key = normalizeChannelName(c.name)
     if (!key) continue
+    if (c.platform) {
+      const pkey = `${c.platform}|${c.order ?? 0}|${key}`
+      grouped.set(pkey, {
+        name: c.name, group: c.platform, rawExtinf: c.rawExtinf,
+        platform: c.platform, order: c.order ?? 0,
+        urls: c.urls.map((u) => ({ url: u, source: c.source })),
+      })
+      continue
+    }
+    // 这 4 个平台分类完全由新增订阅填充，忽略普通源/旧清单里的旧内容
+    if (PLATFORM_REPLACE_CATS.has(finalCategory(c.group, c.name))) continue
     if (!grouped.has(key)) grouped.set(key, { name: c.name, group: c.group, rawExtinf: c.rawExtinf, urls: [], sources: new Set() })
     const g = grouped.get(key)
     // 名称更"正规"的（较长、带 tvg- 属性）作为显示名
@@ -158,14 +176,33 @@ if (MODE === 'refresh') {
 
 function managedParsedChannels() {
   if (!existsSync(MANAGED)) return []
-  return parseMulti(readFileSync(MANAGED, 'utf-8'))
+  const list = parseMulti(readFileSync(MANAGED, 'utf-8'))
+  // 恢复平台频道的标记与源内顺序，使 health 模式也跳过直播间探活并保持订阅顺序
+  const counters = new Map()
+  for (const c of list) {
+    const g = String(c.group || '').trim()
+    const p = PLATFORM_REPLACE_CATS.has(g) ? g
+      : (PLATFORM_REPLACE_CATS.has(finalCategory(g, c.name)) ? finalCategory(g, c.name) : '')
+    if (p) {
+      c.platform = p
+      c.order = counters.get(p) || 0
+      counters.set(p, c.order + 1)
+    }
+  }
+  return list
 }
 function channelChannels(list) { return list.reduce((s, c) => s + c.urls.length, 0) }
 
 // ---------- 逐线路探活 ----------
-// 构造扁平任务：{ chIdx, url, ... }
+// 构造扁平任务：{ chIdx, url, ... }；平台新增订阅为实时直播间，跳过探活以免误删且拖慢
 const tasks = []
-channelList.forEach((c, ci) => c.urls.forEach((u) => tasks.push({ ci, url: typeof u === 'string' ? u : u.url, src: typeof u === 'string' ? '' : u.source })))
+channelList.forEach((c, ci) => {
+  if (c.platform) {
+    c.keptUrls = c.urls.map((u) => (typeof u === 'string' ? u : u.url))
+    return
+  }
+  c.urls.forEach((u) => tasks.push({ ci, url: typeof u === 'string' ? u : u.url, src: typeof u === 'string' ? '' : u.source }))
+})
 
 let done = 0
 const results = await runPool(tasks, CONCURRENCY, async (t) => {
@@ -177,6 +214,7 @@ const results = await runPool(tasks, CONCURRENCY, async (t) => {
 // 回填：每个频道保留 alive 的线路，按响应时间排序，最多 MAX_LINES 条
 const deadLines = []
 channelList.forEach((c, ci) => {
+  if (c.platform) return
   const mine = results.filter((r) => r.ci === ci)
   const aliveLines = mine.filter((r) => r.status === 'alive')
     .sort((a, b) => (a.ms || 9999) - (b.ms || 9999))
@@ -197,7 +235,7 @@ const report = isRefresh ? {
   total: tasks.length, usable: tasks.length - deadLines.length, added: channelsWithLines.length,
   skippedDedup: 0, dryRun: DRY_RUN, dead: deadLines.length,
   channels: channelsWithLines.length, lines: channelChannels(channelsWithLines),
-  addedList: channelsWithLines.slice(0, 60).map((c) => ({ name: c.name, group: toNativeGroup(c.group, c.name), url: c.keptUrls[0], source: 'public' })),
+  addedList: channelsWithLines.slice(0, 60).map((c) => ({ name: c.name, group: c.platform || finalCategory(c.group, c.name), url: c.keptUrls[0], source: 'public' })),
 } : {
   type: 'healthcheck', time: new Date().toISOString(), file: MANAGED,
   total: tasks.length, alive: tasks.length - deadLines.length, dead: deadLines.length,
@@ -216,7 +254,7 @@ function renderPlaylist(channels) {
   for (const c of channels) {
     // 删公告/教程等无意义项
     if (shouldDrop(c.group, c.name)) continue
-    const cat = finalCategory(c.group, c.name)
+    const cat = c.platform || finalCategory(c.group, c.name)
     if (!byCat.has(cat)) byCat.set(cat, [])
     byCat.get(cat).push(c)
   }
